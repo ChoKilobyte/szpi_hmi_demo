@@ -66,6 +66,7 @@ static i2s_chan_handle_t tx_handle;
 static volatile bool flush_requested = false;
 static volatile bool playback_running = false;
 static volatile bool playback_active = false;   /* 会话进行中才允许写 DMA */
+static bool playback_stopped = true;            /* 停写及 DMA 复位均已确认 */
 static SemaphoreHandle_t playback_wake = NULL;
 static SemaphoreHandle_t playback_lock = NULL;
 static EventGroupHandle_t playback_events = NULL;
@@ -97,17 +98,28 @@ void audio_output_get_diag(audio_output_diag_t *out)
   out->underruns = audio_output_get_underruns();
 }
 
-void audio_output_set_active(bool active)
+static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiver)
 {
-  if (playback_active == active) {
-    return;
+  if (playback_lock == NULL) {
+    return ESP_ERR_INVALID_STATE;
   }
-  if (playback_lock &&
-      xSemaphoreTake(playback_lock, pdMS_TO_TICKS(250)) != pdTRUE) {
+  if (xSemaphoreTake(playback_lock, pdMS_TO_TICKS(250)) != pdTRUE) {
     ESP_LOGW(TAG, "playback state lock timeout, keep current state");
-    return;
+    return ESP_ERR_TIMEOUT;
   }
 
+  /* 状态判断必须串行化；暂停后的会话结束仍要补做接收缓冲清场。 */
+  if (playback_active == active && (active || playback_stopped)) {
+    if (!active && flush_receiver) {
+      audio_receiver_flush();
+      audio_resample_reset();
+      output_cursor_reset();
+    }
+    xSemaphoreGive(playback_lock);
+    return ESP_OK;
+  }
+
+  esp_err_t ret = ESP_OK;
   if (active) {
     /* 启动不能清接收缓冲：兜底会话由首个音频包触发，此时锚点和 PCM
      * 已经建立；清掉后 buffered 流可能没有下一次锚点而永久无声。 */
@@ -119,6 +131,7 @@ void audio_output_set_active(bool active)
       xEventGroupClearBits(playback_events, PLAYBACK_IDLE_BIT);
     }
     playback_active = true;
+    playback_stopped = false;
     if (playback_wake) {
       xSemaphoreGive(playback_wake);
     }
@@ -128,6 +141,7 @@ void audio_output_set_active(bool active)
       xEventGroupClearBits(playback_events, PLAYBACK_IDLE_BIT);
     }
     playback_active = false;
+    playback_stopped = false;
     flush_requested = false;
     if (playback_wake) {
       xSemaphoreGive(playback_wake);
@@ -141,23 +155,49 @@ void audio_output_set_active(bool active)
                                  pdTRUE, pdTRUE, pdMS_TO_TICKS(250)) != 0;
     }
     if (idle && tx_handle) {
-      if (i2s_channel_disable(tx_handle) == ESP_OK) {
-        esp_err_t err = i2s_channel_enable(tx_handle);
+      esp_err_t err = i2s_channel_disable(tx_handle);
+      if (err == ESP_OK) {
+        err = i2s_channel_enable(tx_handle);
         if (err != ESP_OK) {
           ESP_LOGE(TAG, "I2S flush enable failed: %s", esp_err_to_name(err));
+          ret = err;
         }
+      } else if (err != ESP_ERR_INVALID_STATE) {
+        /* 已 disabled 是安全的停写状态；其他错误必须告知调用方。 */
+        ESP_LOGE(TAG, "I2S flush disable failed: %s", esp_err_to_name(err));
+        ret = err;
       }
-      audio_receiver_flush();
+      if (ret == ESP_OK) {
+        playback_stopped = true;
+      }
+      if (flush_receiver) {
+        audio_receiver_flush();
+      }
       audio_resample_reset();
       output_cursor_reset();
-      ESP_LOGI(TAG, "playback IDLE");
+      if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "playback IDLE");
+      }
+    } else if (idle) {
+      /* 没有 TX 句柄时播放任务同样已经确认 idle。 */
+      playback_stopped = true;
     } else {
       ESP_LOGW(TAG, "playback idle ack timeout; skip DMA reset");
+      ret = ESP_ERR_TIMEOUT;
     }
   }
-  if (playback_lock) {
-    xSemaphoreGive(playback_lock);
-  }
+  xSemaphoreGive(playback_lock);
+  return ret;
+}
+
+esp_err_t audio_output_set_active(bool active)
+{
+  return audio_output_set_active_internal(active, true);
+}
+
+esp_err_t audio_output_pause(void)
+{
+  return audio_output_set_active_internal(false, false);
 }
 
 bool audio_output_is_active(void)
@@ -491,6 +531,7 @@ void audio_output_start(void) {
   /* 播放任务常驻（服务启动即创建），靠 playback_active 门控是否写 DMA：
    * 空闲期不写静音，把 TX 让给本机提示音；会话开始立刻开写。 */
   playback_active = false;
+  playback_stopped = true;
   if (playback_wake == NULL) {
     playback_wake = xSemaphoreCreateBinary();
   }

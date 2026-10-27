@@ -578,13 +578,31 @@ static bool enter_listening(void)
     return true;
 }
 
+static bool alert_pause_airplay(void)
+{
+    /* 先完成 playback_lock 停写，再进入 audio_out 的 s_lock 切 codec。 */
+    esp_err_t err = airplay_esp32_set_output_active(false);
+    if (err == ESP_OK) err = audio_out_airplay_end();
+    if (err != ESP_OK) {
+        /* 停写未确认时绝不能切采样率；关功放进入安全静音，保留恢复标志。 */
+        ESP_LOGE(TAG, "AirPlay 告警暂停失败，保持 codec 并关闭功放：%s", esp_err_to_name(err));
+        pa_en(0);
+        return false;
+    }
+    return true;
+}
+
 static void alert_dismiss(void)
 {
     tone_stop();
     audio_out_set_alert_override(false);            // 恢复告警前的本机硬件音量
     if (s_alert_resume_airplay && airplay_esp32_session_active()) {
-        audio_out_airplay_begin();                 // 会话仍在：恢复 44.1kHz 输出
-        airplay_esp32_set_output_active(true);
+        esp_err_t err = audio_out_airplay_begin();  // 会话仍在：恢复 44.1kHz 输出
+        if (err == ESP_OK) err = airplay_esp32_set_output_active(true);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "AirPlay 告警恢复失败：%s", esp_err_to_name(err));
+            pa_en(0);
+        }
     } else if (!audio_out_airplay_active()) {
         pa_en(0);
     }
@@ -752,14 +770,14 @@ static void intent_router(const intent_t *it)
         tone_stop();
         audio_out_set_alert_override(true);          // 警笛必须最大音量，逻辑音量留待解除后恢复
         s_alert_resume_airplay = audio_out_airplay_active();
+        bool siren_ready = true;
         if (s_alert_resume_airplay) {
-            airplay_esp32_set_output_active(false);  // 先停 AirPlay PCM 写入，不能让音乐继续
-            audio_out_airplay_end();                // 释放 I2S 并切回警笛所需的 16kHz
+            siren_ready = alert_pause_airplay();    // 保留锚点，恢复时自动追上实时位置
         }
         s_state = UI_STATE_ALERT;
         ui_post_evt(UI_EVT_STATE, s_state, NULL);
         ui_post_evt(UI_EVT_ALERT_SHOW, 0, NULL);
-        tone_play(TONE_SIREN);                        // 循环警报，直到解除
+        if (siren_ready) tone_play(TONE_SIREN);       // 循环警报，直到解除
         ESP_LOGI(TAG, "-> ALERT");
         break;
 
@@ -857,9 +875,7 @@ static void intent_router(const intent_t *it)
         if (s_state == UI_STATE_ALERT && audio_out_airplay_active()) {
             /* 告警期间新接入的会话同样必须让路，并重新补上警笛命令。 */
             s_alert_resume_airplay = true;
-            airplay_esp32_set_output_active(false);
-            audio_out_airplay_end();
-            tone_play(TONE_SIREN);
+            if (alert_pause_airplay()) tone_play(TONE_SIREN);
         }
         s_music_playing = true;
         ui_post_evt(UI_EVT_AIRPLAY, 1, NULL);

@@ -53,7 +53,11 @@ void audio_output_flush(void);
 
 /* 会话门控：AirPlay 会话进行中才允许写 DMA（空闲期把 TX 让给本机提示音）。
  * 播放任务在服务启动时就创建好，靠这个开关起停，避免"任务未就绪"的时序问题。 */
-void audio_output_set_active(bool active);
+esp_err_t audio_output_set_active(bool active);
+
+/* 告警临时暂停：停写并清 DMA/重采样状态，但保留接收缓冲和时序锚点。
+ * 恢复后由时序层丢弃过期帧；会话结束仍用 set_active(false) 完整清场。 */
+esp_err_t audio_output_pause(void);
 bool audio_output_is_active(void);
 
 /* 诊断快照（每秒清零的计数器 + 累计值），用于串口定位"没声音" */

@@ -190,12 +190,19 @@ static void session_task(void *arg)
                     ESP_LOGE(TAG, "audio_begin 失败：%s", esp_err_to_name(err));
                 }
             }
-            audio_output_set_active(true);   /* 播放任务开始写 DMA */
+            esp_err_t output_err = audio_output_set_active(true); /* 播放任务开始写 DMA */
+            if (output_err != ESP_OK) {
+                ESP_LOGE(TAG, "播放激活失败：%s", esp_err_to_name(output_err));
+            } else {
+                ESP_LOGI(TAG, "AirPlay 会话开始（I2S 44.1kHz，播放任务已激活）");
+            }
             if (s_cfg.on_event) s_cfg.on_event(AIRPLAY_EVT_SESSION_BEGIN, 0, 0, NULL);
-            ESP_LOGI(TAG, "AirPlay 会话开始（I2S 44.1kHz，播放任务已激活）");
         } else {
-            audio_output_set_active(false);  /* 先停写，再切回 16k */
-            if (s_cfg.audio_end) {
+            /* playback_lock 释放后才进入 audio_out 的 s_lock，禁止反向嵌套。 */
+            esp_err_t output_err = audio_output_set_active(false); /* 先停写，再切回 16k */
+            if (output_err != ESP_OK) {
+                ESP_LOGE(TAG, "停写未确认，保持当前 codec：%s", esp_err_to_name(output_err));
+            } else if (s_cfg.audio_end) {
                 esp_err_t err = s_cfg.audio_end();
                 if (err != ESP_OK) {
                     ESP_LOGE(TAG, "audio_end 失败：%s", esp_err_to_name(err));
@@ -446,10 +453,11 @@ bool airplay_esp32_session_active(void)
     return s_session_active;
 }
 
-void airplay_esp32_set_output_active(bool active)
+esp_err_t airplay_esp32_set_output_active(bool active)
 {
-    if (!s_session_active && active) return;
-    audio_output_set_active(active);
+    if (!s_session_active && active) return ESP_ERR_INVALID_STATE;
+    /* 告警暂停保留锚点；真正的会话结束仍走 set_active(false) 完整清场。 */
+    return active ? audio_output_set_active(true) : audio_output_pause();
 }
 
 /*---------------- 会话期远程控制（DACP） ----------------*/

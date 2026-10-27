@@ -11,7 +11,7 @@
 #define FACE_RING_MARGIN   8
 #define FACE_TIMER_MS      60       /* 状态弧/思考轨道限制到约 17fps */
 
-/* 参数全部按鱼身基准直径的百分比描述，同一表驱动 30/144px 两种尺寸。 */
+/* 参数全部按鱼身基准直径的百分比描述，同一表驱动 30/64/80/144px 各档尺寸。 */
 typedef struct {
     int eye_w, eye_h, eye_y;
     int gaze_x;
@@ -131,9 +131,9 @@ static void face_render(face_ctx_t *ctx)
     lv_obj_set_size(ctx->mouth, mw, mh);
     lv_obj_set_pos(ctx->mouth, mx, my);
 
-    /* 上下两片圆唇夹着深色开口，说话只改变开口和唇距。 */
-    int lip_h = (mh + 1) / 2;
-    if (lip_h < 2) lip_h = 2;
+    /* 上下唇之间保留 1~2px 深色开口，避免说话时张嘴被完全盖住。 */
+    int lip_h = (mh - 1) / 2;
+    if (lip_h < 1) lip_h = 1;
     if (mouth_kind != MOUTH_OPEN) lip_h = ctx->size >= 100 ? 4 : 2;
     for (int i = 0; i < 2; i++) {
         int ly = my + (i == 0 ? 0 : mh - lip_h);
