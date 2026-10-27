@@ -44,11 +44,7 @@ extern "C" {
 #define UI_FONT_NUM_L     (&lv_font_montserrat_32)
 #define UI_FONT_NUM_XL    (&lv_font_montserrat_48)
 
-/* 布局网格（§3.1）—— 状态栏/页点高度不变，保证内容区仍为 192px */
-#define UI_STATUS_BAR_H   24
-#define UI_PAGE_DOTS_H    24
-#define UI_CONTENT_H      (240 - UI_STATUS_BAR_H - UI_PAGE_DOTS_H)  // 192
-#define UI_CONTENT_Y      UI_STATUS_BAR_H
+/* 布局网格（§3.1） */
 #define UI_MARGIN_X       12
 
 /* 圆角 / 间距 / 动画（参考项目 350ms；小屏取更短，避免拖影） */

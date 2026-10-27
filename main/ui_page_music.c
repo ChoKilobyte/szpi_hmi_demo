@@ -5,7 +5,7 @@
 
 #include "ui_theme.h"
 
-#define COVER_SIZE       128
+#define COVER_SIZE       168
 #define SPECTRUM_COUNT   7
 #define BG_ANIM_MS       500
 
@@ -28,7 +28,7 @@ static int s_output_rms;
 static int s_bands[4];
 static int s_track_idx;
 static int s_volume = 70;
-static int s_voice_panel_y = 192;
+static int s_voice_panel_y = 240;
 
 static const uint32_t s_demo_palettes[5][3] = {
     {0x49352B, 0x101114, 0xE8A47C}, {0x263B4C, 0x101114, 0x7EC8FF},
@@ -177,9 +177,9 @@ static void spectrum_refresh(void)
         lv_obj_set_style_line_width(s_segments[i], 2 + level / 25, 0);
         lv_obj_set_style_line_opa(s_segments[i], 60 + level * 2, 0);
         lv_obj_set_style_line_color(s_segments[i], lv_color_hex(accent), 0);
-        int h = 10 + level * 32 / 100;
+        int h = 16 + level * 128 / 100;
         lv_obj_set_height(s_bars[i], h);
-        lv_obj_set_y(s_bars[i], 140 - h);
+        lv_obj_set_y(s_bars[i], 176 - h);
         lv_obj_set_style_bg_opa(s_bars[i], s_playing ? 170 + level : 60, 0);
     }
 }
@@ -292,7 +292,7 @@ void ui_page_music_set_state(ui_state_t state)
     lv_anim_t zoom;
     lv_anim_init(&zoom);
     lv_anim_set_var(&zoom, s_cover_card);
-    lv_anim_set_values(&zoom, lv_obj_get_style_transform_zoom(s_cover_card, 0), voice ? 218 : 256);
+    lv_anim_set_values(&zoom, lv_obj_get_style_transform_zoom(s_cover_card, 0), voice ? 205 : 256);
     lv_anim_set_time(&zoom, 220);
     lv_anim_set_exec_cb(&zoom, card_zoom_exec);
     lv_anim_set_path_cb(&zoom, lv_anim_path_ease_out);
@@ -306,7 +306,7 @@ void ui_page_music_set_state(ui_state_t state)
     lv_anim_t panel;
     lv_anim_init(&panel);
     lv_anim_set_var(&panel, s_voice_panel);
-    lv_anim_set_values(&panel, s_voice_panel_y, voice ? 144 : 192);
+    lv_anim_set_values(&panel, s_voice_panel_y, voice ? 192 : 240);
     lv_anim_set_time(&panel, 220);
     lv_anim_set_exec_cb(&panel, voice_panel_y_exec);
     lv_anim_set_path_cb(&panel, lv_anim_path_ease_out);
@@ -335,7 +335,7 @@ void ui_page_music_set_pcm(int packed_bands, int output_rms)
     for (int i = 0; i < 4; i++) s_bands[i] = (packed_bands >> (i * 8)) & 0xFF;
     s_output_rms = clamp100(output_rms);
     spectrum_refresh();
-    /* bass 只给封面 0–3% 呼吸；语音让位时由 85% 动画独占缩放。 */
+    /* bass 只给封面 0–3% 呼吸；语音让位时由 80% 动画独占缩放。 */
     if (s_state == UI_STATE_IDLE && s_art && s_playing) {
         lv_obj_set_style_transform_zoom(s_cover_card, 256 + s_bands[0] * 3 / 100, 0);
     }
@@ -363,7 +363,7 @@ static lv_obj_t *make_control(lv_obj_t *parent, int x, const char *symbol, inten
 {
     lv_obj_t *btn = lv_btn_create(parent);
     lv_obj_set_size(btn, 72, 44);
-    lv_obj_set_pos(btn, x, 144);
+    lv_obj_set_pos(btn, x, 188);
     lv_obj_set_style_bg_color(btn, lv_color_hex(0x101114), 0);
     lv_obj_set_style_bg_opa(btn, LV_OPA_60, 0);
     lv_obj_set_style_radius(btn, 12, 0);
@@ -387,7 +387,7 @@ void ui_page_music_create(lv_obj_t *parent)
     lv_obj_set_style_bg_opa(parent, LV_OPA_COVER, 0);
 
     lv_obj_t *shade = lv_obj_create(parent);
-    lv_obj_set_size(shade, 320, UI_CONTENT_H);
+    lv_obj_set_size(shade, 320, 240);
     lv_obj_set_pos(shade, 0, 0);
     lv_obj_set_style_bg_color(shade, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(shade, LV_OPA_30, 0);  /* 30% 黑遮罩，无逐帧模糊 */
@@ -397,7 +397,7 @@ void ui_page_music_create(lv_obj_t *parent)
 
     s_cover_card = lv_obj_create(parent);
     lv_obj_set_size(s_cover_card, COVER_SIZE, COVER_SIZE);
-    lv_obj_set_pos(s_cover_card, 96, 8);
+    lv_obj_set_pos(s_cover_card, 76, 8);
     lv_obj_set_style_radius(s_cover_card, 8, 0);
     lv_obj_set_style_bg_color(s_cover_card, lv_color_hex(0x26292E), 0);
     lv_obj_set_style_bg_opa(s_cover_card, LV_OPA_COVER, 0);
@@ -417,8 +417,8 @@ void ui_page_music_create(lv_obj_t *parent)
     static const lv_point_t segment_points[] = { {0, 4}, {20, 4} };
     for (int i = 0; i < SPECTRUM_COUNT; i++) {
         int angle = i * 360 / SPECTRUM_COUNT;
-        int x = 160 + 68 * lv_trigo_sin(angle + 90) / 32768;
-        int y = 72 + 68 * lv_trigo_sin(angle) / 32768;
+        int x = 160 + 88 * lv_trigo_sin(angle + 90) / 32768;
+        int y = 92 + 88 * lv_trigo_sin(angle) / 32768;
         s_segments[i] = lv_line_create(parent);
         lv_line_set_points(s_segments[i], segment_points, 2);
         lv_obj_set_size(s_segments[i], 20, 8);
@@ -430,8 +430,8 @@ void ui_page_music_create(lv_obj_t *parent)
         lv_obj_add_flag(s_segments[i], LV_OBJ_FLAG_HIDDEN);
 
         s_bars[i] = lv_obj_create(parent);
-        lv_obj_set_size(s_bars[i], 12, 10);
-        lv_obj_set_pos(s_bars[i], 88 + i * 22, 130);
+        lv_obj_set_size(s_bars[i], 12, 16);
+        lv_obj_set_pos(s_bars[i], 88 + i * 22, 160);
         lv_obj_set_style_radius(s_bars[i], 6, 0);
         lv_obj_set_style_bg_color(s_bars[i], lv_color_hex(0x7EC8FF), 0);
         lv_obj_set_style_bg_opa(s_bars[i], 100, 0);
@@ -446,8 +446,8 @@ void ui_page_music_create(lv_obj_t *parent)
     make_control(parent, 196, LV_SYMBOL_NEXT, INTENT_MUSIC_NEXT);
 
     s_voice_panel = lv_obj_create(parent);
-    lv_obj_set_size(s_voice_panel, 320, 44);
-    lv_obj_set_pos(s_voice_panel, 0, 192);
+    lv_obj_set_size(s_voice_panel, 320, 48);
+    lv_obj_set_pos(s_voice_panel, 0, 240);
     lv_obj_set_style_bg_color(s_voice_panel, lv_color_hex(0x15171C), 0);
     lv_obj_set_style_bg_opa(s_voice_panel, LV_OPA_90, 0);
     lv_obj_set_style_radius(s_voice_panel, 16, 0);

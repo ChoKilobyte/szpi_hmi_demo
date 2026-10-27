@@ -544,7 +544,7 @@ void ui_face_status_create(void)
 {
     if (s_status_face == NULL) {
         s_status_face = ui_face_create(lv_layer_top(), 30);
-        lv_obj_set_pos(s_status_face, 272, 26); /* 右上空白区，不遮状态栏、页点和卡片 */
+        lv_obj_set_pos(s_status_face, 4, 4); /* 左上角落，不遮页点和音乐封面 */
     }
 }
 

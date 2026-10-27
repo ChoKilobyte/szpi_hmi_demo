@@ -2,7 +2,6 @@
 #include <string.h>
 #include "ui_theme.h"
 #include "ui_intent.h"
-#include "ui_status_bar.h"
 
 static lv_obj_t *s_vol_slider = NULL;
 static lv_obj_t *s_vol_val = NULL;
@@ -17,6 +16,7 @@ static bool s_auto_sync = false;   /* 程序同步开关状态时置位，避免
 static int s_volume = 70;
 static int s_identity = 0;
 static int s_brightness = 100;
+static const char *const s_id_names[] = { "爸爸", "妈妈", "访客" };
 
 /* 身份按钮：选中白底黑字，未选深灰白字（白=强调） */
 static void id_btn_apply(int i, bool selected)
@@ -198,7 +198,7 @@ void ui_page_settings_create(lv_obj_t *parent)
         ui_theme_add_press_bounce(btn);
         lv_obj_add_event_cb(btn, id_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         lv_obj_t *lb = lv_label_create(btn);
-        lv_label_set_text(lb, ui_identity_name(i));
+        lv_label_set_text(lb, s_id_names[i]);
         lv_obj_set_style_text_font(lb, UI_FONT_CN, 0);
         lv_obj_center(lb);
         s_id_btns[i] = btn;

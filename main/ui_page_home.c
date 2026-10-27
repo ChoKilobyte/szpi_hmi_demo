@@ -80,7 +80,7 @@ static void subtitle_show(const char *text)
     lv_label_set_text(s_subtitle, short_text);
     lv_obj_clear_flag(s_subtitle, LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_style_opa(s_subtitle, LV_OPA_TRANSP, 0);
-    lv_obj_set_y(s_subtitle, 158);
+    lv_obj_set_y(s_subtitle, 204);
 
     lv_anim_t a;
     lv_anim_init(&a);
@@ -92,7 +92,7 @@ static void subtitle_show(const char *text)
     lv_anim_t y;
     lv_anim_init(&y);
     lv_anim_set_var(&y, s_subtitle);
-    lv_anim_set_values(&y, 158, 146);
+    lv_anim_set_values(&y, 204, 192);
     lv_anim_set_time(&y, 220);
     lv_anim_set_path_cb(&y, lv_anim_path_ease_out);
     lv_anim_set_exec_cb(&y, subtitle_y_exec);
@@ -101,14 +101,14 @@ static void subtitle_show(const char *text)
 
 void ui_page_home_create(lv_obj_t *parent)
 {
-    s_face = ui_face_create(parent, 120);
-    lv_obj_set_pos(s_face, 92, 6);       /* 含状态弧共 136px，短句区留在脸下方 */
+    s_face = ui_face_create(parent, 144);
+    lv_obj_set_pos(s_face, 80, 18);      /* 含状态弧共 160px，短句区留在脸下方 */
     lv_obj_add_flag(s_face, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_face, face_click_cb, LV_EVENT_CLICKED, NULL);
 
     s_subtitle = lv_label_create(parent);
     lv_obj_set_size(s_subtitle, 296, 30);
-    lv_obj_set_pos(s_subtitle, 12, 146);
+    lv_obj_set_pos(s_subtitle, 12, 192);
     lv_obj_set_style_text_font(s_subtitle, UI_FONT_CN, 0);
     lv_obj_set_style_text_color(s_subtitle, UI_COLOR_TEXT, 0);
     lv_obj_set_style_text_align(s_subtitle, LV_TEXT_ALIGN_CENTER, 0);
@@ -120,7 +120,7 @@ void ui_page_home_create(lv_obj_t *parent)
     for (int i = 0; i < WAVE_COUNT; i++) {
         s_wave[i] = lv_obj_create(parent);
         lv_obj_set_size(s_wave[i], width, 4 + i % 3);
-        lv_obj_set_pos(s_wave[i], (320 - total) / 2 + i * (width + gap), 188 - (4 + i % 3));
+        lv_obj_set_pos(s_wave[i], (320 - total) / 2 + i * (width + gap), 222 - (4 + i % 3));
         lv_obj_set_style_radius(s_wave[i], 4, 0);
         lv_obj_set_style_bg_color(s_wave[i], UI_COLOR_LISTEN, 0);
         lv_obj_set_style_border_width(s_wave[i], 0, 0);
@@ -162,7 +162,7 @@ void ui_page_home_set_rms(int rms)
         int h = 4 + rms * weight / 100 * 32 / 100;
         if (h > 36) h = 36;
         lv_obj_set_height(s_wave[i], h);
-        lv_obj_set_y(s_wave[i], 188 - h);
+        lv_obj_set_y(s_wave[i], 224 - h);
     }
 }
 

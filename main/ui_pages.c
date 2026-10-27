@@ -6,7 +6,7 @@
 #include "ui_screensaver.h"
 #include "ui_theme.h"
 
-#define PAGE_H           UI_CONTENT_H
+#define PAGE_H           240
 #define PAGE_LAST        (UI_PAGE_COUNT - 1)
 #define PAGE_ANIM_MS     220
 #define GUIDE_ANIM_MS    300
@@ -118,10 +118,10 @@ static void first_guide(void)
 
 void ui_pages_create(lv_obj_t *parent)
 {
-    /* 内容区固定在状态栏下方；触摸、惯性、吸附和弹性全部由 LVGL 处理。 */
+    /* 三页全屏显示；触摸、惯性、吸附和弹性全部由 LVGL 处理。 */
     s_cont = lv_obj_create(parent);
     lv_obj_set_size(s_cont, 320, PAGE_H);
-    lv_obj_set_pos(s_cont, 0, UI_CONTENT_Y);
+    lv_obj_set_pos(s_cont, 0, 0);
     lv_obj_set_style_bg_color(s_cont, UI_COLOR_BG, 0);
     lv_obj_set_style_bg_opa(s_cont, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_cont, 0, 0);

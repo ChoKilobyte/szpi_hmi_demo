@@ -44,7 +44,7 @@ typedef enum {
     INTENT_MUSIC_PREV,   // 上一首（⏮；>3s 先回本曲开头）
     INTENT_MUSIC_TOGGLE, // 播放/暂停
     INTENT_IDENTITY_SET, // payload = 0爸爸/1妈妈/2访客
-    INTENT_NAV_PAGE,     // payload = 页号（底部按钮/状态栏快捷跳转）
+    INTENT_NAV_PAGE,     // payload = 页号（页点/按键快捷跳转）
     INTENT_DEVICE_TOGGLE,// payload = 设备序号（设备页开关，模拟回执）
     /* 网络（wifi_net.c 投递；payload 含义见注释） */
     INTENT_NET_UP,       // payload = RSSI(dBm)：已连上 AP 且拿到 IP
@@ -80,8 +80,8 @@ typedef struct {
 
 /*---------------- UI 事件（路由器 → LVGL 任务上下文） ----------------*/
 typedef enum {
-    UI_EVT_STATE = 0,    // arg1 = ui_state_t：状态栏色条 + 聊天页状态动画区
-    UI_EVT_MUSIC_PLAYING,// arg1 = bool：播放状态（影响状态栏紫色）
+    UI_EVT_STATE = 0,    // arg1 = ui_state_t：三页与全局小脸状态动画
+    UI_EVT_MUSIC_PLAYING,// arg1 = bool：播放状态
     UI_EVT_RMS,          // arg1 = 0..100：真实麦克风音量 → 聆听音量条
     UI_EVT_TOAST,        // text：底部浮出 2s 自消
     UI_EVT_ALERT_SHOW,   // 告警弹窗（黑色遮罩 + 深色卡片）
@@ -89,7 +89,7 @@ typedef enum {
     UI_EVT_CHAT_ADD_AI,  // text：AI 气泡（左对齐深灰白字）
     UI_EVT_CHAT_ADD_ME,  // text：我的气泡（右对齐灰）
     UI_EVT_NAV,          // arg1 = 页号
-    UI_EVT_VOLUME,       // arg1 = 0..100：状态栏/音乐页/设置页三处同步
+    UI_EVT_VOLUME,       // arg1 = 0..100：音乐页音量同步
     UI_EVT_IDENTITY,     // arg1 = 0..2
     UI_EVT_MUSIC_NEXT,   // 曲名横向滑动动画 + 进度清零
     UI_EVT_MUSIC_PREV,   // 上一首（反向滑动）；本地演示用
@@ -101,7 +101,7 @@ typedef enum {
     UI_EVT_NET_STATE,    // arg1 = 0 离线 / 1 在线（拿到 IP）；text = "SSID|IP"
     UI_EVT_TIME_SYNCED,  // arg1 = 1：假时钟切真实时间
     /* AirPlay */
-    UI_EVT_AIRPLAY,      // arg1 = 0/1：会话开始/结束（音乐页来源行 + 状态色）
+    UI_EVT_AIRPLAY,      // arg1 = 0/1：会话开始/结束（音乐页来源状态）
     UI_EVT_MUSIC_META,   // text：远端曲名（覆盖假曲名）
     UI_EVT_MUSIC_PROGRESS, // arg1 = 位置(s)，arg2 = 总时长(s)：真实进度校正
     UI_EVT_MUSIC_ARTWORK,  // arg1 = lv_img_dsc_t*（已解码 RGB565，LVGL 任务里接管并显示）

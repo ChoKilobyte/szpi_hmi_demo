@@ -1,5 +1,5 @@
 idf_component_register(SRCS "wifi_net.c" "main.c" "esp32_s3_szp.c" "font_alipuhui20.c"
-                            "ui_theme.c" "ui_status_bar.c" "ui_pages.c"
+                            "ui_theme.c" "ui_pages.c"
                             "ui_page_home.c" "ui_page_chat.c" "ui_page_music.c"
                             "ui_page_device.c" "ui_page_settings.c" "ui_fonts.c" "ui_mascot.c"
                             "ui_face.c" "ui_screensaver.c" "audio_visual.c"

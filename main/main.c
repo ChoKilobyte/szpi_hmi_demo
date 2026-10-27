@@ -21,7 +21,6 @@
 #include "audio_visual.h"
 #include "led.h"
 #include "ui_pages.h"
-#include "ui_status_bar.h"
 #include "ui_alert.h"
 #include "ui_toast.h"
 #include "tone_gen.h"
@@ -742,7 +741,7 @@ static void intent_router(const intent_t *it)
     case INTENT_MUSIC_TOGGLE:
         if (airplay_esp32_remote_play_pause()) {
             /* DACP 已发：手机端通常不会回 RTSP PLAYING/PAUSED，
-             * 本地乐观翻转一次，保证按钮/状态栏立即响应。 */
+             * 本地乐观翻转一次，保证按钮立即响应。 */
             s_music_playing = !s_music_playing;
             ui_post_evt(UI_EVT_MUSIC_PLAYING, s_music_playing, NULL);
             ui_post_evt(UI_EVT_TOAST, 0, s_music_playing ? "播放" : "暂停");
@@ -795,7 +794,7 @@ static void intent_router(const intent_t *it)
         if (v < 0) v = 0;
         s_volume = v;
         audio_out_set_hw_volume(v);                   // 真实调 ES8311（经仲裁层，会话中不重复衰减）
-        ui_post_evt(UI_EVT_VOLUME, v, NULL);          // 状态栏/音乐页/设置页三处同步
+        ui_post_evt(UI_EVT_VOLUME, v, NULL);          // 音乐页音量同步
         if (v == 0) {
             ui_post_evt(UI_EVT_TOAST, 0, "已静音");
         }
@@ -850,7 +849,7 @@ static void intent_router(const intent_t *it)
         wifi_net_get_status(&st);
         char info[64];
         snprintf(info, sizeof(info), "%s|%s", st.ssid, st.ip);
-        ui_post_evt(UI_EVT_NET_STATE, 1, info);       // 状态栏在线点变绿 + 设置页显示真实 SSID/IP
+        ui_post_evt(UI_EVT_NET_STATE, 1, info);       // 小脸与设备页同步在线状态
         ui_post_evt(UI_EVT_TOAST, 0, "已联网");
         ESP_LOGI(TAG, "net up: %s ip=%s rssi=%d", st.ssid, st.ip, it->payload);
         airplay_net_ready();                          // 有 IP 了：拉起 AirPlay 服务（RTSP + mDNS）
@@ -995,7 +994,6 @@ void app_main(void)
         ui_theme_init();
         lv_obj_t *scr = lv_scr_act();
         ui_pages_create(scr);             // 小安 → 音乐 → 设备，三页不循环
-        ui_status_bar_create(scr);        // 后建于内容区，24px 状态栏始终可见
         ui_face_status_create();          // layer_top 全局小脸 + 4px 状态弧
         ui_screensaver_create();          // 独立时钟屏保层，不占页号
         ui_alert_init();
