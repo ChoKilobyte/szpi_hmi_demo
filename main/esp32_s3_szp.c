@@ -532,6 +532,10 @@ void bsp_lvgl_start(void)
     lvgl_cfg.task_priority = 5;
     lvgl_cfg.task_affinity = 0;
     lvgl_cfg.task_stack = 6144;      /* 原 4096：图片缩放 + 中文字体渲染更保险 */
+    /* esp_lvgl_port 把 lv_timer_handler() 返回的 1ms 当作可长睡信号；
+     * 默认 500ms 上限会让 20ms 的 UI 队列定时器规律性停顿约 500ms。
+     * 将最长睡眠压到一个 FreeRTOS tick，定时器仍由 LVGL 的返回值正常调度。 */
+    lvgl_cfg.task_max_sleep_ms = 10;
     ESP_ERROR_CHECK(lvgl_port_init(&lvgl_cfg));
     ESP_LOGI(TAG, "LVGL task pinned to core %d (prio %d, stack %d)",
              lvgl_cfg.task_affinity, lvgl_cfg.task_priority, lvgl_cfg.task_stack);

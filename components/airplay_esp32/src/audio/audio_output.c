@@ -99,13 +99,18 @@ void audio_output_get_diag(audio_output_diag_t *out)
 
 void audio_output_set_active(bool active)
 {
-  if (playback_lock) {
-    xSemaphoreTake(playback_lock, portMAX_DELAY);
+  if (playback_active == active) {
+    return;
   }
+  if (playback_lock &&
+      xSemaphoreTake(playback_lock, pdMS_TO_TICKS(250)) != pdTRUE) {
+    ESP_LOGW(TAG, "playback state lock timeout, keep current state");
+    return;
+  }
+
   if (active) {
-    /* 告警暂停期间仍可能收到网络包，恢复前必须丢掉旧 PCM。 */
-    audio_receiver_flush();
-    audio_resample_reset();
+    /* 启动不能清接收缓冲：兜底会话由首个音频包触发，此时锚点和 PCM
+     * 已经建立；清掉后 buffered 流可能没有下一次锚点而永久无声。 */
     flush_requested = false;
     diag_total_frames = 0;
     diag_first_write_logged = false;
@@ -127,22 +132,28 @@ void audio_output_set_active(bool active)
     if (playback_wake) {
       xSemaphoreGive(playback_wake);
     }
-    /* 等播放任务越过循环顶部，确认在途 i2s_channel_write 已返回。 */
+
+    /* 写 DMA 使用有限超时，因此正常路径 100ms 内必然确认 idle。
+     * 超时则绝不再 disable/enable，避免与仍在写的任务形成竞态。 */
+    bool idle = true;
     if (playback_events && playback_task_handle) {
-      xEventGroupWaitBits(playback_events, PLAYBACK_IDLE_BIT,
-                          pdTRUE, pdTRUE, portMAX_DELAY);
+      idle = xEventGroupWaitBits(playback_events, PLAYBACK_IDLE_BIT,
+                                 pdTRUE, pdTRUE, pdMS_TO_TICKS(250)) != 0;
     }
-    /* 播放任务已停写，disable→enable 清掉 DMA 环中的旧音乐尾音。 */
-    if (i2s_channel_disable(tx_handle) == ESP_OK) {
-      esp_err_t err = i2s_channel_enable(tx_handle);
-      if (err != ESP_OK) {
-        ESP_LOGE(TAG, "I2S flush enable failed: %s", esp_err_to_name(err));
+    if (idle && tx_handle) {
+      if (i2s_channel_disable(tx_handle) == ESP_OK) {
+        esp_err_t err = i2s_channel_enable(tx_handle);
+        if (err != ESP_OK) {
+          ESP_LOGE(TAG, "I2S flush enable failed: %s", esp_err_to_name(err));
+        }
       }
+      audio_receiver_flush();
+      audio_resample_reset();
+      output_cursor_reset();
+      ESP_LOGI(TAG, "playback IDLE");
+    } else {
+      ESP_LOGW(TAG, "playback idle ack timeout; skip DMA reset");
     }
-    audio_receiver_flush();
-    audio_resample_reset();
-    output_cursor_reset();
-    ESP_LOGI(TAG, "playback IDLE");
   }
   if (playback_lock) {
     xSemaphoreGive(playback_lock);
@@ -353,7 +364,7 @@ static void playback_task(void *arg) {
       led_audio_feed(play_buf, play_samples);
       esp_err_t werr = i2s_channel_write(tx_handle, play_buf,
                                          play_samples * 2 * sizeof(int16_t),
-                                         &written, portMAX_DELAY);
+                                         &written, pdMS_TO_TICKS(100));
       if (werr == ESP_OK) {
         __atomic_add_fetch(&output_submitted_frames,
                            (uint64_t)(written / (2U * sizeof(int16_t))),
@@ -380,12 +391,12 @@ static void playback_task(void *arg) {
       sec_zero++;
       diag_zero_reads++;
       // Receiver underflow — output a frame of silence.  Block on the DMA
-      // write (portMAX_DELAY) so the write itself paces the loop, instead of a
+      // write (bounded timeout) so the write itself paces the loop, instead of a
       // short timeout plus vTaskDelay(1) which produced jittery silence.
       led_audio_feed(silence, FRAME_SAMPLES);
       if (i2s_channel_write(tx_handle, silence,
                             (size_t)FRAME_SAMPLES * 2 * sizeof(int16_t),
-                            &written, portMAX_DELAY) == ESP_OK) {
+                            &written, pdMS_TO_TICKS(100)) == ESP_OK) {
         __atomic_add_fetch(&output_submitted_frames,
                            (uint64_t)(written / (2U * sizeof(int16_t))),
                            __ATOMIC_RELAXED);

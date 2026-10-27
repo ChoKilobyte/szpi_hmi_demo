@@ -1,6 +1,6 @@
 #pragma once
 
-/* ui_face —— LVGL 矢量表情脸：情绪（五官）与语音状态（状态弧）正交。 */
+/* ui_face —— DeepSeek 蓝绿胖鱼：情绪造型与语音状态弧正交。 */
 
 #include <stdbool.h>
 #include "lvgl.h"
@@ -20,7 +20,7 @@ typedef enum {
     UI_FACE_CONFUSED,
 } ui_face_emotion_t;
 
-/* size 是圆脸直径，根对象额外留 8px 给 4px 状态弧。 */
+/* size 是鱼身布局基准，根对象额外留 8px 给 4px 状态弧。 */
 lv_obj_t *ui_face_create(lv_obj_t *parent, int size);
 
 /* 兼容小智 21 种 emotion 字符串，未识别值回退 neutral；新调用覆盖旧动画。 */
