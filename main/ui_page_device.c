@@ -4,9 +4,23 @@
 #include "ui_theme.h"
 
 #define DEV_COUNT 4
+#define ICON_PART_MAX 18
+
+typedef enum {
+    ICON_PART_BG,
+    ICON_PART_BORDER,
+    ICON_PART_LINE,
+} icon_part_type_t;
+
+typedef struct {
+    lv_obj_t *obj;
+    icon_part_type_t type;
+} icon_part_t;
 
 static lv_obj_t *s_card[DEV_COUNT];
 static lv_obj_t *s_icon[DEV_COUNT];
+static icon_part_t s_icon_part[DEV_COUNT][ICON_PART_MAX];
+static int s_icon_part_count[DEV_COUNT];
 static lv_obj_t *s_dot[DEV_COUNT];
 static lv_obj_t *s_pending[DEV_COUNT];
 static lv_obj_t *s_ack[DEV_COUNT];
@@ -43,12 +57,116 @@ static void ack_fade_ready(lv_anim_t *a)
 
 static void card_refresh(int id)
 {
+    lv_color_t color = s_on[id] ? lv_color_hex(0x2B2B33) : UI_COLOR_TEXT2;
     lv_obj_set_style_bg_color(s_card[id], s_on[id] ? lv_color_hex(0xFFF1E0) : lv_color_hex(0x232830), 0);
-    lv_obj_set_style_text_color(s_icon[id], s_on[id] ? lv_color_hex(0x2B2B33) : UI_COLOR_TEXT2, 0);
+    for (int i = 0; i < s_icon_part_count[id]; i++) {
+        icon_part_t *part = &s_icon_part[id][i];
+        if (part->type == ICON_PART_BG) {
+            lv_obj_set_style_bg_color(part->obj, color, 0);
+        } else if (part->type == ICON_PART_BORDER) {
+            lv_obj_set_style_border_color(part->obj, color, 0);
+        } else {
+            lv_obj_set_style_line_color(part->obj, color, 0);
+        }
+    }
     lv_obj_set_style_bg_color(s_dot[id], s_on[id] ? UI_COLOR_LISTEN : UI_COLOR_TRACK, 0);
     lv_obj_set_style_shadow_color(s_dot[id], UI_COLOR_LISTEN, 0);
     lv_obj_set_style_shadow_width(s_dot[id], s_on[id] ? 12 : 0, 0);
     lv_obj_set_style_shadow_opa(s_dot[id], s_on[id] ? LV_OPA_60 : LV_OPA_TRANSP, 0);
+}
+
+static void icon_register(int id, lv_obj_t *obj, icon_part_type_t type)
+{
+    int count = s_icon_part_count[id];
+    if (count >= ICON_PART_MAX) return;
+    s_icon_part[id][count].obj = obj;
+    s_icon_part[id][count].type = type;
+    s_icon_part_count[id] = count + 1;
+}
+
+static lv_obj_t *icon_rect(int id, int x, int y, int w, int h, int radius, bool outline)
+{
+    lv_obj_t *obj = lv_obj_create(s_icon[id]);
+    lv_obj_set_size(obj, w, h);
+    lv_obj_set_pos(obj, x, y);
+    lv_obj_set_style_radius(obj, radius, 0);
+    lv_obj_set_style_bg_opa(obj, outline ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(obj, outline ? 3 : 0, 0);
+    lv_obj_set_style_pad_all(obj, 0, 0);
+    lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    icon_register(id, obj, outline ? ICON_PART_BORDER : ICON_PART_BG);
+    return obj;
+}
+
+static void icon_line(int id, int x1, int y1, int x2, int y2, int width)
+{
+    int x = x1 < x2 ? x1 : x2;
+    int y = y1 < y2 ? y1 : y2;
+    lv_point_t points[2] = {
+        {x1 - x + width, y1 - y + width},
+        {x2 - x + width, y2 - y + width},
+    };
+    lv_obj_t *line = lv_line_create(s_icon[id]);
+    lv_line_set_points(line, points, 2);
+    lv_obj_set_size(line, (x1 > x2 ? x1 - x2 : x2 - x1) + width * 2 + 1,
+                    (y1 > y2 ? y1 - y2 : y2 - y1) + width * 2 + 1);
+    lv_obj_set_pos(line, x - width, y - width);
+    lv_obj_set_style_line_width(line, width, 0);
+    lv_obj_set_style_line_rounded(line, true, 0);
+    icon_register(id, line, ICON_PART_LINE);
+}
+
+static void icon_bulb(int id)
+{
+    icon_rect(id, 17, 5, 22, 24, LV_RADIUS_CIRCLE, true);
+    icon_rect(id, 23, 29, 10, 10, 3, false);
+    icon_rect(id, 21, 40, 14, 3, 2, false);
+    icon_line(id, 28, 0, 28, 3, 2);
+    icon_line(id, 8, 9, 12, 12, 2);
+    icon_line(id, 44, 12, 48, 9, 2);
+    icon_line(id, 7, 24, 12, 24, 2);
+    icon_line(id, 44, 24, 49, 24, 2);
+}
+
+static void icon_snowflake(int id)
+{
+    icon_line(id, 8, 28, 48, 28, 3);
+    icon_line(id, 18, 11, 38, 45, 3);
+    icon_line(id, 18, 45, 38, 11, 3);
+    icon_line(id, 12, 23, 12, 33, 2);
+    icon_line(id, 44, 23, 44, 33, 2);
+    icon_line(id, 18, 19, 25, 16, 2);
+    icon_line(id, 13, 16, 18, 23, 2);
+    icon_line(id, 38, 37, 43, 40, 2);
+    icon_line(id, 31, 40, 38, 33, 2);
+    icon_line(id, 13, 40, 18, 33, 2);
+    icon_line(id, 18, 37, 25, 40, 2);
+    icon_line(id, 38, 23, 43, 16, 2);
+    icon_line(id, 31, 16, 38, 19, 2);
+}
+
+static void icon_curtain(int id)
+{
+    icon_rect(id, 5, 5, 46, 3, 2, false);
+    icon_rect(id, 3, 4, 4, 5, LV_RADIUS_CIRCLE, false);
+    icon_rect(id, 49, 4, 4, 5, LV_RADIUS_CIRCLE, false);
+    icon_rect(id, 9, 10, 16, 35, 4, true);
+    icon_rect(id, 31, 10, 16, 35, 4, true);
+    icon_line(id, 14, 12, 14, 42, 2);
+    icon_line(id, 20, 12, 20, 42, 2);
+    icon_line(id, 36, 12, 36, 42, 2);
+    icon_line(id, 42, 12, 42, 42, 2);
+    icon_rect(id, 8, 30, 18, 3, 1, false);
+    icon_rect(id, 30, 30, 18, 3, 1, false);
+}
+
+static void icon_socket(int id)
+{
+    icon_rect(id, 8, 5, 40, 45, 10, true);
+    icon_rect(id, 17, 16, 5, 13, 2, false);
+    icon_rect(id, 34, 16, 5, 13, 2, false);
+    icon_rect(id, 26, 33, 4, 7, 2, false);
+    icon_rect(id, 22, 40, 12, 3, 2, false);
 }
 
 static void card_event_cb(lv_event_t *e)
@@ -107,9 +225,6 @@ void ui_page_device_set_online(bool online)
 
 void ui_page_device_create(lv_obj_t *parent)
 {
-    static const char *const icons[DEV_COUNT] = {
-        LV_SYMBOL_CHARGE, LV_SYMBOL_POWER, LV_SYMBOL_UP, LV_SYMBOL_EYE_OPEN,
-    };
     for (int i = 0; i < DEV_COUNT; i++) {
         int col = i % 2, row = i / 2;
         s_card[i] = lv_btn_create(parent);
@@ -123,10 +238,18 @@ void ui_page_device_create(lv_obj_t *parent)
         lv_obj_clear_flag(s_card[i], LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_event_cb(s_card[i], card_event_cb, LV_EVENT_ALL, (void *)(intptr_t)i);
 
-        s_icon[i] = lv_label_create(s_card[i]);
-        lv_label_set_text(s_icon[i], icons[i]);
-        lv_obj_set_style_text_font(s_icon[i], UI_FONT_NUM_L, 0);
+        s_icon[i] = lv_obj_create(s_card[i]);
+        lv_obj_set_size(s_icon[i], 56, 56);
         lv_obj_align(s_icon[i], LV_ALIGN_CENTER, 0, -8);
+        lv_obj_set_style_bg_opa(s_icon[i], LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(s_icon[i], 0, 0);
+        lv_obj_set_style_pad_all(s_icon[i], 0, 0);
+        lv_obj_clear_flag(s_icon[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        s_icon_part_count[i] = 0;
+        if (i == 0) icon_bulb(i);
+        else if (i == 1) icon_snowflake(i);
+        else if (i == 2) icon_curtain(i);
+        else icon_socket(i);
 
         s_dot[i] = lv_obj_create(s_card[i]);
         lv_obj_set_size(s_dot[i], 9, 9);
