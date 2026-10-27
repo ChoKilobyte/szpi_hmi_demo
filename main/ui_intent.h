@@ -66,6 +66,9 @@ typedef enum {
     INTENT_T_LISTEN_END, // 聆听 5s 到（或再次 PTT）
     INTENT_T_THINK_END,  // 思考 1.5s 到
     INTENT_T_SPEAK_END,  // 播报（合成旋律）结束
+    INTENT_EMOTION,      // text = 小智 emotion 字符串，覆盖式更新表情
+    INTENT_SCREENSAVER_ENTER, // 独立屏保层进入：路由器降低背光
+    INTENT_SCREENSAVER_EXIT,  // 触摸/拿起/唤醒退出：恢复原亮度
 } intent_type_t;
 
 typedef struct {
@@ -104,6 +107,11 @@ typedef enum {
     UI_EVT_MUSIC_ARTWORK,  // arg1 = lv_img_dsc_t*（已解码 RGB565，LVGL 任务里接管并显示）
     UI_EVT_AUTO_ROTATE,    // arg1 = 0/1：设置页「旋转」开关同步
     UI_EVT_ORIENT_CALIBRATED, // arg1 = 1：校准成功（更新"已校准"提示）
+    UI_EVT_OUTPUT_RMS,   // arg1 = 0..100：扬声器输出包络 → 嘴型/说话弧
+    UI_EVT_MUSIC_PCM,    // arg1 = 4×8bit 频段包络，arg2 = 总输出音量
+    UI_EVT_EMOTION,      // text = emotion；单列覆盖队列，新事件替换旧事件
+    UI_EVT_SUBTITLE,     // text = 一行短句（字幕开关默认关闭）
+    UI_EVT_ACTIVITY,     // 唤醒/拿起等活动：退出屏保并重置 30s 计时
 } ui_evt_type_t;
 
 typedef struct {

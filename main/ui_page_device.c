@@ -1,105 +1,149 @@
 #include "ui_page_device.h"
-#include "ui_theme.h"
+
 #include "ui_intent.h"
-#include "ui_toast.h"
+#include "ui_theme.h"
 
-#define DEV_COUNT 3
+#define DEV_COUNT 4
 
-static const char *const s_dev_names[DEV_COUNT] = { "客厅灯", "空调", "窗帘" };
+static lv_obj_t *s_card[DEV_COUNT];
+static lv_obj_t *s_icon[DEV_COUNT];
+static lv_obj_t *s_dot[DEV_COUNT];
+static lv_obj_t *s_pending[DEV_COUNT];
+static lv_obj_t *s_ack[DEV_COUNT];
+static bool s_on[DEV_COUNT] = { true, false, true, false };
+static bool s_online = true;
 
-static lv_obj_t *s_switch[DEV_COUNT] = {0};
-static lv_obj_t *s_spinner[DEV_COUNT] = {0};
-static lv_obj_t *s_state_label[DEV_COUNT] = {0};
-static bool s_dev_on[DEV_COUNT] = { true, false, true };   /* 假初始状态 */
+static void zoom_exec(void *var, int32_t value)
+{
+    lv_obj_set_style_transform_zoom((lv_obj_t *)var, (lv_coord_t)value, 0);
+}
+
+static void card_zoom(lv_obj_t *card, int from, int to, int duration)
+{
+    lv_anim_del(card, zoom_exec);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, card);
+    lv_anim_set_values(&a, from, to);
+    lv_anim_set_time(&a, duration);
+    lv_anim_set_exec_cb(&a, zoom_exec);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+}
+
+static void ack_opa_exec(void *var, int32_t value)
+{
+    lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)value, 0);
+}
+
+static void ack_fade_ready(lv_anim_t *a)
+{
+    lv_obj_add_flag((lv_obj_t *)a->var, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void card_refresh(int id)
+{
+    lv_obj_set_style_bg_color(s_card[id], s_on[id] ? lv_color_hex(0xFFF1E0) : lv_color_hex(0x232830), 0);
+    lv_obj_set_style_text_color(s_icon[id], s_on[id] ? lv_color_hex(0x2B2B33) : UI_COLOR_TEXT2, 0);
+    lv_obj_set_style_bg_color(s_dot[id], s_on[id] ? UI_COLOR_LISTEN : UI_COLOR_TRACK, 0);
+    lv_obj_set_style_shadow_color(s_dot[id], UI_COLOR_LISTEN, 0);
+    lv_obj_set_style_shadow_width(s_dot[id], s_on[id] ? 12 : 0, 0);
+    lv_obj_set_style_shadow_opa(s_dot[id], s_on[id] ? LV_OPA_60 : LV_OPA_TRANSP, 0);
+}
+
+static void card_event_cb(lv_event_t *e)
+{
+    int id = (int)(intptr_t)lv_event_get_user_data(e);
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
+        card_zoom(s_card[id], 256, 240, 80);       /* 94% / 80ms */
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        card_zoom(s_card[id], 240, 256, 140);
+    } else if (code == LV_EVENT_CLICKED) {
+        intent_post(INTENT_DEVICE_TOGGLE, id);     /* 成功状态等待后端 ACK */
+    }
+}
 
 void ui_page_device_show_spin(int dev_id)
 {
     if (dev_id < 0 || dev_id >= DEV_COUNT) return;
-    lv_obj_add_flag(s_switch[dev_id], LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(s_spinner[dev_id], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_pending[dev_id], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_ack[dev_id], LV_OBJ_FLAG_HIDDEN);
 }
 
 void ui_page_device_ack(int dev_id)
 {
     if (dev_id < 0 || dev_id >= DEV_COUNT) return;
-    s_dev_on[dev_id] = !s_dev_on[dev_id];
-    lv_label_set_text(s_state_label[dev_id], s_dev_on[dev_id] ? "开" : "关");
-    /* 白色=开启（参考项目的强调色约定），关闭降到弱化灰 */
-    lv_obj_set_style_text_color(s_state_label[dev_id],
-                                s_dev_on[dev_id] ? UI_COLOR_TEXT : UI_COLOR_TEXT_MUTED, 0);
-    if (s_dev_on[dev_id]) {
-        lv_obj_add_state(s_switch[dev_id], LV_STATE_CHECKED);
-    } else {
-        lv_obj_clear_state(s_switch[dev_id], LV_STATE_CHECKED);
+    s_on[dev_id] = !s_on[dev_id];
+    card_refresh(dev_id);
+    lv_obj_add_flag(s_pending[dev_id], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_ack[dev_id], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_opa(s_ack[dev_id], LV_OPA_COVER, 0);
+    lv_obj_move_foreground(s_ack[dev_id]);
+
+    /* 勾形脉冲独立于点按缩放，明确表示“回执成功”。 */
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_ack[dev_id]);
+    lv_anim_set_values(&a, LV_OPA_COVER, LV_OPA_TRANSP);
+    lv_anim_set_time(&a, 600);
+    lv_anim_set_exec_cb(&a, ack_opa_exec);
+    lv_anim_set_ready_cb(&a, ack_fade_ready);
+    lv_anim_start(&a);
+}
+
+void ui_page_device_set_online(bool online)
+{
+    s_online = online;
+    for (int i = 0; i < DEV_COUNT; i++) {
+        lv_obj_set_style_opa(s_card[i], online ? LV_OPA_COVER : LV_OPA_60, 0);
     }
-    lv_obj_clear_flag(s_switch[dev_id], LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(s_spinner[dev_id], LV_OBJ_FLAG_HIDDEN);
-
-    /* 回执 Toast（如“客厅灯 已打开”） */
-    char tip[48];
-    lv_snprintf(tip, sizeof(tip), "%s %s", s_dev_names[dev_id], s_dev_on[dev_id] ? "开" : "关");
-    ui_toast_show(tip);
-}
-
-/* 点开关 → 意图总线（路由器模拟 0.5s 回执后 ACK） */
-static void switch_cb(lv_event_t *e)
-{
-    int id = (int)(intptr_t)lv_event_get_user_data(e);
-    /* 先恢复原视觉状态，等 ACK 再真正翻转（状态以后端为准） */
-    if (s_dev_on[id]) lv_obj_add_state(s_switch[id], LV_STATE_CHECKED);
-    else              lv_obj_clear_state(s_switch[id], LV_STATE_CHECKED);
-    intent_post(INTENT_DEVICE_TOGGLE, id);
-}
-
-static void device_row(lv_obj_t *parent, int y, int id)
-{
-    lv_obj_t *row = lv_obj_create(parent);
-    lv_obj_set_size(row, 296, 36);
-    lv_obj_set_pos(row, 12, y);
-    ui_theme_apply_row(row);
-    lv_obj_set_style_pad_all(row, 0, 0);
-    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-
-    lv_obj_t *name = lv_label_create(row);
-    lv_label_set_text(name, s_dev_names[id]);
-    lv_obj_set_style_text_font(name, UI_FONT_CN, 0);
-    lv_obj_set_style_text_color(name, UI_COLOR_TEXT, 0);
-    lv_obj_set_pos(name, 12, 7);
-
-    s_state_label[id] = lv_label_create(row);
-    lv_label_set_text(s_state_label[id], s_dev_on[id] ? "开" : "关");
-    lv_obj_set_style_text_font(s_state_label[id], UI_FONT_CN, 0);
-    lv_obj_set_style_text_color(s_state_label[id],
-                                s_dev_on[id] ? UI_COLOR_TEXT : UI_COLOR_TEXT_MUTED, 0);
-    lv_obj_set_pos(s_state_label[id], 96, 7);
-
-    s_switch[id] = lv_switch_create(row);
-    lv_obj_set_size(s_switch[id], 42, 24);
-    lv_obj_set_pos(s_switch[id], 242, 6);
-    if (s_dev_on[id]) lv_obj_add_state(s_switch[id], LV_STATE_CHECKED);
-    ui_theme_apply_switch(s_switch[id]);
-    lv_obj_add_event_cb(s_switch[id], switch_cb, LV_EVENT_VALUE_CHANGED, (void *)(intptr_t)id);
-
-    s_spinner[id] = lv_spinner_create(row, 1000, 60);
-    lv_obj_set_size(s_spinner[id], 20, 20);
-    lv_obj_set_pos(s_spinner[id], 253, 8);
-    lv_obj_set_style_arc_color(s_spinner[id], UI_COLOR_ACCENT, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(s_spinner[id], UI_COLOR_TRACK, LV_PART_MAIN);
-    lv_obj_add_flag(s_spinner[id], LV_OBJ_FLAG_HIDDEN);
 }
 
 void ui_page_device_create(lv_obj_t *parent)
 {
+    static const char *const icons[DEV_COUNT] = {
+        LV_SYMBOL_CHARGE, LV_SYMBOL_POWER, LV_SYMBOL_UP, LV_SYMBOL_EYE_OPEN,
+    };
     for (int i = 0; i < DEV_COUNT; i++) {
-        device_row(parent, i * 40, i);
-    }
+        int col = i % 2, row = i / 2;
+        s_card[i] = lv_btn_create(parent);
+        lv_obj_set_size(s_card[i], 146, 104);
+        lv_obj_set_pos(s_card[i], 10 + col * 154, 10 + row * 112);
+        lv_obj_set_style_radius(s_card[i], 18, 0);
+        lv_obj_set_style_border_width(s_card[i], 0, 0);
+        lv_obj_set_style_shadow_width(s_card[i], 0, 0);
+        lv_obj_set_style_pad_all(s_card[i], 0, 0);
+        lv_obj_clear_flag(s_card[i], LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(s_card[i], card_event_cb, LV_EVENT_ALL, (void *)(intptr_t)i);
 
-    /* 只保留一行数值汇总，删掉分组标题与语音引导长句 */
-    lv_obj_t *env = lv_label_create(parent);
-    lv_label_set_text(env, "24°C   55%   320lx");
-    lv_obj_set_style_text_font(env, UI_FONT_CN, 0);
-    lv_obj_set_style_text_color(env, UI_COLOR_TEXT_MUTED, 0);
-    lv_obj_set_width(env, 320);
-    lv_obj_set_style_text_align(env, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(env, 0, 132);
+        s_icon[i] = lv_label_create(s_card[i]);
+        lv_label_set_text(s_icon[i], icons[i]);
+        lv_obj_set_style_text_font(s_icon[i], UI_FONT_NUM_L, 0);
+        lv_obj_align(s_icon[i], LV_ALIGN_CENTER, 0, -8);
+
+        s_dot[i] = lv_obj_create(s_card[i]);
+        lv_obj_set_size(s_dot[i], 9, 9);
+        lv_obj_align(s_dot[i], LV_ALIGN_BOTTOM_MID, 0, -14);
+        lv_obj_set_style_radius(s_dot[i], LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_width(s_dot[i], 0, 0);
+        lv_obj_set_style_pad_all(s_dot[i], 0, 0);
+        lv_obj_clear_flag(s_dot[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+        s_pending[i] = lv_spinner_create(s_card[i], 800, 60);
+        lv_obj_set_size(s_pending[i], 24, 24);
+        lv_obj_align(s_pending[i], LV_ALIGN_CENTER, 0, -8);
+        lv_obj_set_style_arc_color(s_pending[i], UI_COLOR_LISTEN, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(s_pending[i], UI_COLOR_TRACK, LV_PART_MAIN);
+        lv_obj_add_flag(s_pending[i], LV_OBJ_FLAG_HIDDEN);
+
+        s_ack[i] = lv_label_create(s_card[i]);
+        lv_label_set_text(s_ack[i], LV_SYMBOL_OK);
+        lv_obj_set_style_text_font(s_ack[i], UI_FONT_NUM_L, 0);
+        lv_obj_set_style_text_color(s_ack[i], UI_COLOR_LISTEN, 0);
+        lv_obj_align(s_ack[i], LV_ALIGN_CENTER, 0, -8);
+        lv_obj_add_flag(s_ack[i], LV_OBJ_FLAG_HIDDEN);
+        card_refresh(i);
+    }
+    ui_page_device_set_online(s_online);
 }

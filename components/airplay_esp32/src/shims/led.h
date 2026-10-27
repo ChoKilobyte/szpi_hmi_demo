@@ -25,6 +25,10 @@ void led_init(void);
  */
 void led_audio_feed(const int16_t *pcm, size_t stereo_samples);
 
+/* 可选的 UI 包络分析钩子：由主固件注册，音频任务只回调，不直接依赖 LVGL。 */
+typedef void (*led_audio_analytics_cb_t)(const int16_t *pcm, size_t stereo_samples);
+void led_audio_set_analytics_cb(led_audio_analytics_cb_t cb);
+
 /**
  * Set error state (e.g., speaker fault, decode failure).
  * Clears automatically on next playback state change.

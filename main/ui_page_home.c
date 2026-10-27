@@ -1,78 +1,190 @@
 #include "ui_page_home.h"
+
+#include <string.h>
+
+#include "ui_face.h"
 #include "ui_theme.h"
-#include "ui_intent.h"
-#include "ui_mascot.h"
 
-/* 中轴竖排：内容区 192px
- *   时钟 48 号单行 y=2..54，日期 18 号 y=38..60，
- *   看板娘 132×132 根容器 y=58..190（120px 头像居中，光晕 132/圆环 130）。
- * 日期与看板娘光晕只重叠 2px，文字不会压到图像。 */
-#define HOME_MASCOT_Y   58
+#define WAVE_COUNT 7
 
-static lv_obj_t *s_clock = NULL;
+static lv_obj_t *s_face;
+static lv_obj_t *s_subtitle;
+static lv_obj_t *s_wave[WAVE_COUNT];
+static lv_timer_t *s_sub_hide_timer;
 static ui_state_t s_state = UI_STATE_IDLE;
-static bool s_music = false;
+static int s_rms;
+static int s_output_rms;
+static bool s_subtitles_enabled;      /* 默认关字幕，协议文本仍由音频输出 */
+static char s_pending_subtitle[64];
 
-static void clock_timer_cb(lv_timer_t *t)
+static void face_click_cb(lv_event_t *e)
 {
-    (void)t;
-    char buf[8];
-    ui_theme_clock_str(buf, sizeof(buf));
-    lv_label_set_text(s_clock, buf);
+    (void)e;
+    intent_post(INTENT_PTT, 0);
 }
 
-static void date_timer_cb(lv_timer_t *t)
+static void subtitle_opa_exec(void *var, int32_t value)
 {
-    lv_obj_t *label = (lv_obj_t *)t->user_data;   /* LVGL 8.3：用户数据在 timer 结构体里 */
-    char buf[32];
-    ui_theme_clock_date_str(buf, sizeof(buf));
-    lv_label_set_text(label, buf);
+    lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)value, 0);
+}
+
+static void subtitle_y_exec(void *var, int32_t value)
+{
+    lv_obj_set_y((lv_obj_t *)var, (lv_coord_t)value);
+}
+
+static void subtitle_hide_ready(lv_anim_t *a)
+{
+    lv_obj_add_flag((lv_obj_t *)a->var, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void subtitle_fade_out(void)
+{
+    if (s_subtitle == NULL || lv_obj_has_flag(s_subtitle, LV_OBJ_FLAG_HIDDEN)) return;
+    lv_anim_del(s_subtitle, NULL);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_subtitle);
+    lv_anim_set_values(&a, LV_OPA_COVER, LV_OPA_TRANSP);
+    lv_anim_set_time(&a, 220);
+    lv_anim_set_exec_cb(&a, subtitle_opa_exec);
+    lv_anim_set_ready_cb(&a, subtitle_hide_ready);
+    lv_anim_start(&a);
+}
+
+static void subtitle_hide_timer_cb(lv_timer_t *timer)
+{
+    lv_timer_pause(timer);
+    subtitle_fade_out();
+}
+
+static void subtitle_show(const char *text)
+{
+    if (!s_subtitles_enabled || text == NULL || text[0] == '\0' || s_state != UI_STATE_SPEAKING) {
+        return;
+    }
+    /* 最多 12 个 UTF-8 码点，避免按字节截断中文。 */
+    char short_text[64];
+    int chars = 0, src = 0, dst = 0;
+    while (text[src] && chars < 12 && dst < (int)sizeof(short_text) - 4) {
+        int len = ((unsigned char)text[src] & 0x80) == 0 ? 1 :
+                  ((unsigned char)text[src] & 0xE0) == 0xC0 ? 2 :
+                  ((unsigned char)text[src] & 0xF0) == 0xE0 ? 3 : 4;
+        for (int j = 0; j < len && text[src]; j++) short_text[dst++] = text[src++];
+        chars++;
+    }
+    short_text[dst] = '\0';
+
+    lv_timer_pause(s_sub_hide_timer);
+    lv_anim_del(s_subtitle, NULL);
+    lv_label_set_text(s_subtitle, short_text);
+    lv_obj_clear_flag(s_subtitle, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_opa(s_subtitle, LV_OPA_TRANSP, 0);
+    lv_obj_set_y(s_subtitle, 204);
+
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_subtitle);
+    lv_anim_set_values(&a, LV_OPA_TRANSP, LV_OPA_COVER);
+    lv_anim_set_time(&a, 220);
+    lv_anim_set_exec_cb(&a, subtitle_opa_exec);
+    lv_anim_start(&a);
+    lv_anim_t y;
+    lv_anim_init(&y);
+    lv_anim_set_var(&y, s_subtitle);
+    lv_anim_set_values(&y, 204, 192);
+    lv_anim_set_time(&y, 220);
+    lv_anim_set_path_cb(&y, lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&y, subtitle_y_exec);
+    lv_anim_start(&y);
 }
 
 void ui_page_home_create(lv_obj_t *parent)
 {
-    /* 大时钟：48 号单行，整行在中轴线上 */
-    s_clock = lv_label_create(parent);
-    lv_label_set_text(s_clock, "10:23");
-    lv_obj_set_style_text_font(s_clock, UI_FONT_NUM_XL, 0);
-    lv_obj_set_style_text_color(s_clock, UI_COLOR_TEXT, 0);
-    lv_obj_set_pos(s_clock, 0, 2);
-    lv_obj_set_width(s_clock, 320);
-    lv_obj_set_style_text_align(s_clock, LV_TEXT_ALIGN_CENTER, 0);
-    lv_timer_create(clock_timer_cb, 1000, NULL);
+    s_face = ui_face_create(parent, 144);
+    lv_obj_set_pos(s_face, 80, 18);
+    lv_obj_add_flag(s_face, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_face, face_click_cb, LV_EVENT_CLICKED, NULL);
 
-    /* 日期/星期居中 */
-    lv_obj_t *date = lv_label_create(parent);
-    lv_label_set_text(date, "周四 10月16日");
-    lv_obj_set_style_text_font(date, UI_FONT_CN, 0);
-    lv_obj_set_style_text_color(date, UI_COLOR_CAPTION, 0);
-    lv_obj_set_pos(date, 0, 38);
-    lv_obj_set_width(date, 320);
-    lv_obj_set_style_text_align(date, LV_TEXT_ALIGN_CENTER, 0);
-    lv_timer_create(date_timer_cb, 1000, date);
+    s_subtitle = lv_label_create(parent);
+    lv_obj_set_size(s_subtitle, 296, 30);
+    lv_obj_set_pos(s_subtitle, 12, 192);
+    lv_obj_set_style_text_font(s_subtitle, UI_FONT_CN, 0);
+    lv_obj_set_style_text_color(s_subtitle, UI_COLOR_TEXT, 0);
+    lv_obj_set_style_text_align(s_subtitle, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_add_flag(s_subtitle, LV_OBJ_FLAG_HIDDEN);
 
-    /* 看板娘：132px 根容器水平居中（x=94），120px 头像在容器内居中；
-     * 点按由 ui_mascot 内部发 INTENT_PTT。 */
-    lv_obj_t *mascot = ui_mascot_create(parent);
-    lv_obj_set_pos(mascot, (320 - 132) / 2, HOME_MASCOT_Y);
-
-    ui_mascot_set_state(s_state);
-    ui_mascot_set_music(s_music);
+    const int gap = 8;
+    const int width = 7;
+    const int total = WAVE_COUNT * width + (WAVE_COUNT - 1) * gap;
+    for (int i = 0; i < WAVE_COUNT; i++) {
+        s_wave[i] = lv_obj_create(parent);
+        lv_obj_set_size(s_wave[i], width, 4 + i % 3);
+        lv_obj_set_pos(s_wave[i], (320 - total) / 2 + i * (width + gap), 222 - (4 + i % 3));
+        lv_obj_set_style_radius(s_wave[i], 4, 0);
+        lv_obj_set_style_bg_color(s_wave[i], UI_COLOR_LISTEN, 0);
+        lv_obj_set_style_border_width(s_wave[i], 0, 0);
+        lv_obj_set_style_pad_all(s_wave[i], 0, 0);
+        lv_obj_clear_flag(s_wave[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(s_wave[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    s_sub_hide_timer = lv_timer_create(subtitle_hide_timer_cb, 2000, NULL);
+    lv_timer_pause(s_sub_hide_timer);
 }
 
 void ui_page_home_set_state(ui_state_t state)
 {
     s_state = state;
-    ui_mascot_set_state(state);
+    ui_face_set_voice_state(s_face, state);
+    for (int i = 0; i < WAVE_COUNT; i++) {
+        if (state == UI_STATE_LISTENING) lv_obj_clear_flag(s_wave[i], LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_wave[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    if (state == UI_STATE_SPEAKING) {
+        subtitle_show(s_pending_subtitle);
+    } else if (state == UI_STATE_IDLE && !lv_obj_has_flag(s_subtitle, LV_OBJ_FLAG_HIDDEN)) {
+        lv_timer_reset(s_sub_hide_timer);       /* 说完再留 2s */
+        lv_timer_resume(s_sub_hide_timer);
+    } else if (state != UI_STATE_SPEAKING) {
+        subtitle_fade_out();
+    }
 }
 
-void ui_page_home_set_music(bool playing)
-{
-    s_music = playing;
-    ui_mascot_set_music(playing);
-}
+void ui_page_home_set_music(bool playing) { (void)playing; }
 
 void ui_page_home_set_rms(int rms)
 {
-    ui_mascot_set_rms(rms);
+    s_rms = rms;
+    ui_face_set_levels(s_face, s_rms, s_output_rms);
+    if (s_state != UI_STATE_LISTENING) return;
+    for (int i = 0; i < WAVE_COUNT; i++) {
+        int weight = 55 + ((i * 23 + rms * 7) % 45);
+        int h = 4 + rms * weight / 100 * 32 / 100;
+        if (h > 36) h = 36;
+        lv_obj_set_height(s_wave[i], h);
+        lv_obj_set_y(s_wave[i], 224 - h);
+    }
+}
+
+void ui_page_home_set_output_rms(int rms)
+{
+    s_output_rms = rms;
+    ui_face_set_levels(s_face, s_rms, s_output_rms);
+}
+
+void ui_page_home_set_emotion(const char *emotion)
+{
+    ui_face_set_emotion(s_face, emotion);
+}
+
+void ui_page_home_set_online(bool online)
+{
+    ui_face_set_online(s_face, online);
+}
+
+void ui_page_home_set_subtitle(const char *text)
+{
+    strncpy(s_pending_subtitle, text ? text : "", sizeof(s_pending_subtitle) - 1);
+    s_pending_subtitle[sizeof(s_pending_subtitle) - 1] = '\0';
+    subtitle_show(s_pending_subtitle);
 }

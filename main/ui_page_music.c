@@ -1,426 +1,484 @@
-/* 音乐页：AirPlay/本地 Tab、正方形封面 + 曲名/来源/只读进度条、圆形控制键、音量。
- * 切歌时整块「正在播放」区域滑出/滑入；进度条只读，无旋钮、不可拖动。 */
-
 #include "ui_page_music.h"
+
 #include <stdlib.h>
+#include <string.h>
+
 #include "ui_theme.h"
-#include "ui_intent.h"
 
-/* 假曲目表（离线演示） */
-static const char *const s_tracks[] = {
-    "K歌之王 — 陈奕迅",
-    "晴天 — 周杰伦",
-    "平凡之路 — 朴树",
-    "起风了 — 买辣椒也用券",
-    "夜空中最亮的星 — 逃跑计划",
-};
-#define TRACK_CNT  (sizeof(s_tracks) / sizeof(s_tracks[0]))
-#define TRACK_LEN_S  221   /* 假时长 3:41 */
+#define COVER_SIZE       168
+#define SPECTRUM_COUNT   7
+#define BG_ANIM_MS       500
 
-#define COVER_SIZE   84
-#define NOW_X        12
-#define NOW_OUT_X    (-320)
-
-static lv_obj_t *s_track_label = NULL;
-static lv_obj_t *s_bar = NULL;
-static lv_obj_t *s_time_label = NULL;
-static lv_obj_t *s_play_btn_label = NULL;
-static lv_obj_t *s_vol_slider = NULL;
-static lv_obj_t *s_vol_label = NULL;
-static lv_obj_t *s_tab_airplay = NULL;
-static lv_obj_t *s_tab_local = NULL;
-static lv_obj_t *s_now_area = NULL;
-
-static int s_track_idx = 0;
-static int s_progress = 83;      /* 1:23 起播 */
-static int s_track_len = TRACK_LEN_S;   /* 假时长；收到 AirPlay 元数据后换成真实时长 */
-static bool s_playing = false;
-static bool s_airplay = false;
-static bool s_slide_forward = true;   /* 切歌滑动方向：true=下一首（左出右进） */
+static lv_obj_t *s_page;
+static lv_obj_t *s_cover_card;
+static lv_obj_t *s_cover_old;
+static lv_obj_t *s_cover_new;
+static lv_obj_t *s_segments[SPECTRUM_COUNT];
+static lv_obj_t *s_bars[SPECTRUM_COUNT];
+static lv_obj_t *s_play_icon;
+static lv_obj_t *s_voice_panel;
+static lv_obj_t *s_voice_bars[SPECTRUM_COUNT];
+static ui_artwork_t *s_art;
+static ui_artwork_t *s_retiring_art;
+static ui_state_t s_state = UI_STATE_IDLE;
+static bool s_playing;
+static bool s_airplay;
+static int s_mic_rms;
+static int s_output_rms;
+static int s_bands[4];
+static int s_track_idx;
 static int s_volume = 70;
+static int s_voice_panel_y = 240;
 
-static lv_obj_t *s_src_label = NULL;
-static lv_obj_t *s_cover = NULL;
-static lv_obj_t *s_cover_note = NULL;
-static lv_obj_t *s_cover_img = NULL;
-static lv_img_dsc_t *s_art_dsc = NULL;   /* 当前封面（已解码 RGB565，本文件持有所有权） */
+static const uint32_t s_demo_palettes[5][3] = {
+    {0x49352B, 0x101114, 0xE8A47C}, {0x263B4C, 0x101114, 0x7EC8FF},
+    {0x3E304C, 0x101114, 0xC4B5FD}, {0x25473D, 0x101114, 0x6EE7A0},
+    {0x4B3038, 0x101114, 0xFF9AAE},
+};
 
-static void refresh_time(void);
-static void cover_apply_art(void);
-static void art_dsc_free(lv_img_dsc_t *d);
+/* 两个图像缩放动画上下文，避免覆盖图片适配 zoom。 */
+typedef struct {
+    lv_obj_t *img;
+    int base_zoom;
+} cover_zoom_ctx_t;
+static cover_zoom_ctx_t s_old_zoom;
+static cover_zoom_ctx_t s_new_zoom;
 
-/* AirPlay 会话：来源行随会话状态变化（结束回占位文案 + 清封面） */
-void ui_page_music_set_airplay(bool active)
+static struct {
+    uint32_t from[2];
+    uint32_t to[2];
+} s_bg_anim;
+
+static int clamp100(int value)
 {
-    s_airplay = active;
-    if (s_src_label) {
-        lv_label_set_text(s_src_label, active ? "已连接" : "iPhone 投放");
-        lv_obj_set_style_text_color(s_src_label,
-                                    active ? UI_COLOR_MUSIC : UI_COLOR_CAPTION, 0);
-    }
-    if (!active) {
-        /* 会话结束：清掉封面回 ♪ 占位；进度条停在原位（下次会话由远端进度校正） */
-        art_dsc_free(s_art_dsc);
-        s_art_dsc = NULL;
-        cover_apply_art();
-    }
+    if (value < 0) return 0;
+    return value > 100 ? 100 : value;
 }
 
-/* 远端元数据：曲名/艺术家直接覆盖假曲目 */
-void ui_page_music_set_meta(const char *text)
+static void opa_exec(void *var, int32_t value)
 {
-    if (text == NULL || text[0] == '\0' || s_now_area == NULL) return;
-    lv_anim_del(s_now_area, NULL);
-    lv_obj_set_x(s_now_area, NOW_X);   /* 取消可能残留的滑动动画位移 */
-    lv_label_set_text(s_track_label, text);
+    lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)value, 0);
 }
 
-/* 元数据里的真实时长/位置：AirPlay 进度事件每秒/每次变化都会来，直接校正 */
-void ui_page_music_set_progress(int pos_sec, int dur_sec)
+static void art_free(ui_artwork_t *art)
 {
-    if (dur_sec > 0) {
-        s_track_len = dur_sec;
-        lv_bar_set_range(s_bar, 0, s_track_len);
-    }
-    if (pos_sec >= 0) {
-        s_progress = pos_sec;
-        if (s_track_len > 0 && s_progress > s_track_len) s_progress = s_track_len;
-    }
-    refresh_time();
+    if (art == NULL) return;
+    free((void *)art->img.data);
+    free(art);
 }
 
-/* 封面：接管 main 解码好的 lv_img_dsc_t*（NULL = 清除回占位） */
-void ui_page_music_set_artwork(void *img_dsc)
+static int art_base_zoom(const ui_artwork_t *art)
 {
-    lv_img_dsc_t *d = (lv_img_dsc_t *)img_dsc;
-    if (s_art_dsc && s_art_dsc != d) {
-        art_dsc_free(s_art_dsc);
-    }
-    s_art_dsc = d;
-    cover_apply_art();
+    if (art == NULL || art->img.header.w == 0 || art->img.header.h == 0) return 256;
+    int maxdim = art->img.header.w > art->img.header.h ? art->img.header.w : art->img.header.h;
+    int zoom = COVER_SIZE * 256 / maxdim;
+    if (zoom > 768) zoom = 768;    /* 小图最多 3 倍，避免明显马赛克 */
+    return zoom;
 }
 
-static void art_dsc_free(lv_img_dsc_t *d)
+static void cover_zoom_exec(void *var, int32_t value)
 {
-    if (!d) return;
-    if (d->data) {
-        free((void *)d->data);
-    }
-    free(d);
+    cover_zoom_ctx_t *ctx = (cover_zoom_ctx_t *)var;
+    lv_img_set_zoom(ctx->img, (uint16_t)(ctx->base_zoom * value / 256));
 }
 
-/* 把当前封面贴到正方形封面卡片上（zoom 适配，保持正方形比例） */
-static void cover_apply_art(void)
+static void card_zoom_exec(void *var, int32_t value)
 {
-    if (s_cover == NULL) return;
-
-    if (s_art_dsc == NULL || s_art_dsc->data == NULL ||
-        s_art_dsc->header.w == 0 || s_art_dsc->header.h == 0) {
-        if (s_cover_img) {
-            lv_obj_add_flag(s_cover_img, LV_OBJ_FLAG_HIDDEN);
-        }
-        if (s_cover_note) {
-            lv_obj_clear_flag(s_cover_note, LV_OBJ_FLAG_HIDDEN);
-        }
-        return;
-    }
-
-    if (s_cover_img == NULL) {
-        s_cover_img = lv_img_create(s_cover);
-        lv_obj_center(s_cover_img);
-    }
-    lv_img_set_src(s_cover_img, s_art_dsc);
-
-    /* 适配到卡片内 84×84：zoom 单位 1/256，>256 表示放大 */
-    int32_t maxdim = s_art_dsc->header.w > s_art_dsc->header.h
-                         ? s_art_dsc->header.w : s_art_dsc->header.h;
-    int32_t zoom = (maxdim > 0) ? (COVER_SIZE * 256) / maxdim : 256;
-    if (zoom > 512) zoom = 512;     /* 小图最多放大 2×，避免糊成马赛克 */
-    lv_img_set_zoom(s_cover_img, (uint16_t)zoom);
-    lv_obj_clear_flag(s_cover_img, LV_OBJ_FLAG_HIDDEN);
-    if (s_cover_note) {
-        lv_obj_add_flag(s_cover_note, LV_OBJ_FLAG_HIDDEN);
-    }
+    lv_obj_set_style_transform_zoom((lv_obj_t *)var, (lv_coord_t)value, 0);
 }
 
-/*---------------- 切歌滑动动画（整块 now_area 左右滑出/滑入） ----------------*/
-
-static void now_x_anim_exec(void *var, int32_t v)
+static void cover_transition_finish(void)
 {
-    lv_obj_set_x((lv_obj_t *)var, (lv_coord_t)v);
+    lv_obj_add_flag(s_cover_old, LV_OBJ_FLAG_HIDDEN);
+    art_free(s_retiring_art);
+    s_retiring_art = NULL;
 }
 
-static void track_anim_out_ready(lv_anim_t *a)
+static void cover_new_settle_ready(lv_anim_t *a)
 {
     (void)a;
-    /* 滑出完成：换曲名，从另一侧滑入（下一首从右、上一首从左） */
-    lv_label_set_text(s_track_label, s_tracks[s_track_idx]);
-    lv_coord_t from = s_slide_forward ? 320 : -320;
-    lv_obj_set_x(s_now_area, from);
-    lv_anim_t in;
-    lv_anim_init(&in);
-    lv_anim_set_var(&in, s_now_area);
-    lv_anim_set_values(&in, from, NOW_X);
-    lv_anim_set_time(&in, UI_ANIM_MS);
-    lv_anim_set_exec_cb(&in, now_x_anim_exec);
-    lv_anim_set_path_cb(&in, lv_anim_path_ease_out);
-    lv_anim_start(&in);
+    cover_transition_finish();
 }
 
-static void track_slide_anim(bool forward)
+static void cover_new_overshoot_ready(lv_anim_t *a)
 {
-    s_slide_forward = forward;
-    lv_anim_del(s_now_area, now_x_anim_exec);
-
-    lv_anim_t out;
-    lv_anim_init(&out);
-    lv_anim_set_var(&out, s_now_area);
-    lv_anim_set_values(&out, NOW_X, forward ? NOW_OUT_X : 320);
-    lv_anim_set_time(&out, UI_ANIM_FAST_MS);
-    lv_anim_set_exec_cb(&out, now_x_anim_exec);
-    lv_anim_set_path_cb(&out, lv_anim_path_ease_in);
-    lv_anim_set_ready_cb(&out, track_anim_out_ready);
-    lv_anim_start(&out);
+    (void)a;
+    /* 104%→100% 只用 60ms，总时长 240ms，过冲严格限制在 4%。 */
+    lv_anim_t settle;
+    lv_anim_init(&settle);
+    lv_anim_set_var(&settle, &s_new_zoom);
+    lv_anim_set_values(&settle, 266, 256);
+    lv_anim_set_time(&settle, 60);
+    lv_anim_set_exec_cb(&settle, cover_zoom_exec);
+    lv_anim_set_path_cb(&settle, lv_anim_path_ease_out);
+    lv_anim_set_ready_cb(&settle, cover_new_settle_ready);
+    lv_anim_start(&settle);
 }
 
-static void refresh_time(void)
+static uint32_t palette_mix(uint32_t from, uint32_t to, int value, int duration)
 {
-    lv_bar_set_value(s_bar, s_progress, LV_ANIM_ON);
-    lv_label_set_text_fmt(s_time_label, "%d:%02d / %d:%02d",
-                          s_progress / 60, s_progress % 60,
-                          s_track_len / 60, s_track_len % 60);
-}
-
-/* 播放中进度条自动前进：
- *  - AirPlay 会话：每秒 +1s 做插值平滑，真实进度事件到达时由 set_progress 校正；
- *  - 本地演示：走假曲目，到末尾自动下一首。 */
-static void progress_timer_cb(lv_timer_t *t)
-{
-    (void)t;
-    if (!s_playing) return;
-    if (s_progress < s_track_len) {
-        s_progress++;
-        refresh_time();
-        return;
+    uint32_t out = 0;
+    for (int shift = 0; shift < 24; shift += 8) {
+        int a = (from >> shift) & 0xFF;
+        int b = (to >> shift) & 0xFF;
+        int c = a + (b - a) * value / duration;
+        out |= (uint32_t)c << shift;
     }
-    if (!s_airplay) {
-        ui_page_music_next_track();   /* 本地假曲目播完自动下一首 */
-    }
+    return out;
 }
 
-void ui_page_music_set_playing(bool playing)
+static void bg_anim_exec(void *var, int32_t value)
 {
-    s_playing = playing;
-    if (s_play_btn_label) {
-        lv_label_set_text(s_play_btn_label, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
-    }
+    (void)var;
+    uint32_t top = palette_mix(s_bg_anim.from[0], s_bg_anim.to[0], value, BG_ANIM_MS);
+    uint32_t bottom = palette_mix(s_bg_anim.from[1], s_bg_anim.to[1], value, BG_ANIM_MS);
+    lv_obj_set_style_bg_color(s_page, lv_color_hex(top), 0);
+    lv_obj_set_style_bg_grad_color(s_page, lv_color_hex(bottom), 0);
 }
 
-void ui_page_music_next_track(void)
+static void background_to_palette(const uint32_t palette[3])
 {
-    s_track_idx = (s_track_idx + 1) % TRACK_CNT;
-    s_progress = 0;
-    track_slide_anim(true);
-    refresh_time();
+    uint32_t top = palette ? palette[0] : 0x15171C;
+    uint32_t bottom = palette ? palette[1] : 0x0B0C0E;
+    s_bg_anim.from[0] = lv_color_to32(lv_obj_get_style_bg_color(s_page, 0));
+    s_bg_anim.from[1] = lv_color_to32(lv_obj_get_style_bg_grad_color(s_page, 0));
+    s_bg_anim.to[0] = top;
+    s_bg_anim.to[1] = bottom;
+    lv_anim_del(s_page, bg_anim_exec);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_page);
+    lv_anim_set_values(&a, 0, BG_ANIM_MS);
+    lv_anim_set_time(&a, BG_ANIM_MS);
+    lv_anim_set_exec_cb(&a, bg_anim_exec);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+    lv_anim_start(&a);
 }
 
-/* 本地演示的「上一首」语义：播放超过 3s 先回本曲开头，否则切上一首。
- * AirPlay 会话中不会走到这里——main 直接把按钮转给 DACP previtem。 */
-void ui_page_music_prev_track(void)
+static void spectrum_refresh(void)
 {
-    if (s_progress > 3) {
-        s_progress = 0;
-        refresh_time();
-        return;
-    }
-    s_track_idx = (s_track_idx + TRACK_CNT - 1) % TRACK_CNT;
-    s_progress = 0;
-    track_slide_anim(false);
-    refresh_time();
-}
-
-void ui_page_music_set_volume(int vol)
-{
-    if (vol == s_volume) return;   /* 防回环：UI→意图→UI 同值不重复刷 */
-    s_volume = vol;
-    if (s_vol_slider == NULL) return;   /* 建页前的早到事件只记状态 */
-    lv_slider_set_value(s_vol_slider, vol, LV_ANIM_ON);
-    lv_label_set_text_fmt(s_vol_label, "%d", vol);
-}
-
-/*---------------- 事件 ----------------*/
-
-static void vol_slider_cb(lv_event_t *e)
-{
-    int v = lv_slider_get_value(lv_event_get_target(e));
-    if (v != s_volume) {
-        intent_post(INTENT_VOL_SET, v);   /* 统一走意图总线 → 状态单一数据源 */
+    static const int band_for_segment[SPECTRUM_COUNT] = { 0, 1, 2, 3, 3, 2, 1 };
+    uint32_t accent = s_art ? s_art->palette[2] : 0x7EC8FF;
+    for (int i = 0; i < SPECTRUM_COUNT; i++) {
+        int level = s_playing ? s_bands[band_for_segment[i]] : 0;
+        lv_obj_set_style_line_width(s_segments[i], 2 + level / 25, 0);
+        lv_obj_set_style_line_opa(s_segments[i], 60 + level * 2, 0);
+        lv_obj_set_style_line_color(s_segments[i], lv_color_hex(accent), 0);
+        int h = 16 + level * 128 / 100;
+        lv_obj_set_height(s_bars[i], h);
+        lv_obj_set_y(s_bars[i], 176 - h);
+        lv_obj_set_style_bg_opa(s_bars[i], s_playing ? 170 + level : 60, 0);
     }
 }
 
-static void ctrl_btn_cb(lv_event_t *e)
+static void artwork_visibility(void)
 {
-    int id = (int)(intptr_t)lv_event_get_user_data(e);
-    switch (id) {
-    case 0: intent_post(INTENT_MUSIC_PREV, 0);   break;   /* ⏮：AirPlay→DACP，本地→回开头/上一首 */
-    case 1: intent_post(INTENT_MUSIC_TOGGLE, 0); break;
-    case 2: intent_post(INTENT_MUSIC_NEXT, 0);   break;   /* 与摇晃手势同一路由 */
+    bool has_art = s_art != NULL;
+    if (has_art) lv_obj_clear_flag(s_cover_card, LV_OBJ_FLAG_HIDDEN);
+    for (int i = 0; i < SPECTRUM_COUNT; i++) {
+        if (has_art) {
+            lv_obj_clear_flag(s_segments[i], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_bars[i], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_segments[i], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(s_bars[i], LV_OBJ_FLAG_HIDDEN);
+        }
     }
 }
 
-/* Tab 切换：白底选中 / 深色未选（与参考项目的白强调一致） */
-static void tab_apply(lv_obj_t *btn, bool selected)
+void ui_page_music_set_artwork(void *artwork)
 {
-    ui_theme_apply_pill(btn, selected);
-    lv_obj_t *lb = lv_obj_get_child(btn, 0);
-    if (lb) {
-        lv_obj_set_style_text_color(lb,
-                                    selected ? UI_COLOR_ON_ACCENT : UI_COLOR_CAPTION, 0);
+    ui_artwork_t *new_art = (ui_artwork_t *)artwork;
+    /* 快速连换封面：先回收上一轮退休图，再让当前图进入本轮淡出。 */
+    cover_transition_finish();
+    lv_anim_del(&s_old_zoom, cover_zoom_exec);
+    lv_anim_del(&s_new_zoom, cover_zoom_exec);
+    lv_anim_del(s_cover_old, opa_exec);
+    lv_anim_del(s_cover_new, opa_exec);
+
+    s_retiring_art = s_art;
+    s_art = new_art;
+    artwork_visibility();
+    background_to_palette(s_art ? s_art->palette : NULL);
+
+    if (s_retiring_art) {
+        lv_obj_clear_flag(s_cover_old, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_opa(s_cover_old, LV_OPA_COVER, 0);
+        s_old_zoom.img = s_cover_old;
+        s_old_zoom.base_zoom = art_base_zoom(s_retiring_art);
+        lv_img_set_src(s_cover_old, &s_retiring_art->img);
+        lv_obj_center(s_cover_old);
+        lv_anim_t old_zoom;
+        lv_anim_init(&old_zoom);
+        lv_anim_set_var(&old_zoom, &s_old_zoom);
+        lv_anim_set_values(&old_zoom, 256, 245);
+        lv_anim_set_time(&old_zoom, 220);
+        lv_anim_set_exec_cb(&old_zoom, cover_zoom_exec);
+        lv_anim_start(&old_zoom);
+        lv_anim_t old_opa;
+        lv_anim_init(&old_opa);
+        lv_anim_set_var(&old_opa, s_cover_old);
+        lv_anim_set_values(&old_opa, LV_OPA_COVER, LV_OPA_TRANSP);
+        lv_anim_set_time(&old_opa, 200);
+        lv_anim_set_exec_cb(&old_opa, opa_exec);
+        lv_anim_start(&old_opa);
+    } else {
+        lv_obj_add_flag(s_cover_old, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    if (s_art) {
+        lv_obj_clear_flag(s_cover_new, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_opa(s_cover_new, LV_OPA_TRANSP, 0);
+        s_new_zoom.img = s_cover_new;
+        s_new_zoom.base_zoom = art_base_zoom(s_art);
+        lv_img_set_src(s_cover_new, &s_art->img);
+        lv_obj_center(s_cover_new);
+        cover_zoom_exec(&s_new_zoom, 245);
+
+        lv_anim_t zoom;
+        lv_anim_init(&zoom);
+        lv_anim_set_var(&zoom, &s_new_zoom);
+        lv_anim_set_values(&zoom, 245, 266);
+        lv_anim_set_time(&zoom, 180);
+        lv_anim_set_exec_cb(&zoom, cover_zoom_exec);
+        lv_anim_set_path_cb(&zoom, lv_anim_path_ease_out);
+        lv_anim_set_ready_cb(&zoom, cover_new_overshoot_ready);
+        lv_anim_start(&zoom);
+        lv_anim_t opa;
+        lv_anim_init(&opa);
+        lv_anim_set_var(&opa, s_cover_new);
+        lv_anim_set_values(&opa, LV_OPA_TRANSP, LV_OPA_COVER);
+        lv_anim_set_time(&opa, 200);
+        lv_anim_set_exec_cb(&opa, opa_exec);
+        lv_anim_start(&opa);
+    } else {
+        lv_obj_add_flag(s_cover_new, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_cover_card, LV_OBJ_FLAG_HIDDEN);
+        /* 没有新图时无需等交叉动画，旧图可直接退休。 */
+        cover_transition_finish();
+    }
+    spectrum_refresh();
+}
+
+static void voice_panel_y_exec(void *var, int32_t value)
+{
+    s_voice_panel_y = value;
+    lv_obj_set_y((lv_obj_t *)var, value);
+}
+
+static void voice_panel_hide_ready(lv_anim_t *a)
+{
+    lv_obj_add_flag((lv_obj_t *)a->var, LV_OBJ_FLAG_HIDDEN);
+}
+
+void ui_page_music_set_state(ui_state_t state)
+{
+    s_state = state;
+    bool voice = state == UI_STATE_LISTENING || state == UI_STATE_THINKING || state == UI_STATE_SPEAKING;
+    lv_anim_del(s_cover_card, card_zoom_exec);
+    lv_anim_t zoom;
+    lv_anim_init(&zoom);
+    lv_anim_set_var(&zoom, s_cover_card);
+    lv_anim_set_values(&zoom, lv_obj_get_style_transform_zoom(s_cover_card, 0), voice ? 205 : 256);
+    lv_anim_set_time(&zoom, 220);
+    lv_anim_set_exec_cb(&zoom, card_zoom_exec);
+    lv_anim_set_path_cb(&zoom, lv_anim_path_ease_out);
+    lv_anim_start(&zoom);
+
+    lv_anim_del(s_voice_panel, NULL);
+    if (voice) {
+        lv_obj_clear_flag(s_voice_panel, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_voice_panel);
+    }
+    lv_anim_t panel;
+    lv_anim_init(&panel);
+    lv_anim_set_var(&panel, s_voice_panel);
+    lv_anim_set_values(&panel, s_voice_panel_y, voice ? 192 : 240);
+    lv_anim_set_time(&panel, 220);
+    lv_anim_set_exec_cb(&panel, voice_panel_y_exec);
+    lv_anim_set_path_cb(&panel, lv_anim_path_ease_out);
+    if (!voice) lv_anim_set_ready_cb(&panel, voice_panel_hide_ready);
+    lv_anim_start(&panel);
+
+    lv_color_t color = state == UI_STATE_LISTENING ? UI_COLOR_LISTEN :
+                       state == UI_STATE_THINKING ? UI_COLOR_THINK : lv_color_hex(0x7EC8FF);
+    for (int i = 0; i < SPECTRUM_COUNT; i++) {
+        lv_obj_set_style_bg_color(s_voice_bars[i], color, 0);
     }
 }
 
-static void tab_cb(lv_event_t *e)
+void ui_page_music_set_rms(int rms)
 {
-    lv_obj_t *self = lv_event_get_target(e);
-    lv_obj_t *other = (self == s_tab_airplay) ? s_tab_local : s_tab_airplay;
-    tab_apply(self, true);
-    tab_apply(other, false);
+    s_mic_rms = clamp100(rms);
 }
 
-/*---------------- 建页 ----------------*/
+void ui_page_music_set_output_rms(int rms)
+{
+    s_output_rms = clamp100(rms);
+}
 
-static lv_obj_t *make_tab(lv_obj_t *parent, int x, int w, const char *text, bool sel)
+void ui_page_music_set_pcm(int packed_bands, int output_rms)
+{
+    for (int i = 0; i < 4; i++) s_bands[i] = (packed_bands >> (i * 8)) & 0xFF;
+    s_output_rms = clamp100(output_rms);
+    spectrum_refresh();
+    /* bass 只给封面 0–3% 呼吸；语音让位时由 80% 动画独占缩放。 */
+    if (s_state == UI_STATE_IDLE && s_art && s_playing) {
+        lv_obj_set_style_transform_zoom(s_cover_card, 256 + s_bands[0] * 3 / 100, 0);
+    }
+}
+
+static void voice_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    int level = s_state == UI_STATE_SPEAKING ? s_output_rms : s_mic_rms;
+    for (int i = 0; i < SPECTRUM_COUNT; i++) {
+        int h = 4 + level * (45 + (i * 17 + level) % 55) / 100 * 28 / 100;
+        if (s_state == UI_STATE_THINKING) h = 5 + (i % 3) * 4;
+        lv_obj_set_height(s_voice_bars[i], h);
+        lv_obj_set_y(s_voice_bars[i], 36 - h);
+    }
+}
+
+/* C 回调单独写，三个按钮都只投现有音乐控制意图。 */
+static void control_cb(lv_event_t *e)
+{
+    intent_post((intent_type_t)(intptr_t)lv_event_get_user_data(e), 0);
+}
+
+static lv_obj_t *make_control(lv_obj_t *parent, int x, const char *symbol, intent_type_t intent)
 {
     lv_obj_t *btn = lv_btn_create(parent);
-    lv_obj_set_size(btn, w, 24);
-    lv_obj_set_pos(btn, x, 0);
-    lv_obj_set_style_pad_all(btn, 0, 0);
-    ui_theme_apply_pill(btn, sel);
-    ui_theme_add_press_bounce(btn);
-    lv_obj_add_event_cb(btn, tab_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *lb = lv_label_create(btn);
-    lv_label_set_text(lb, text);
-    lv_obj_set_style_text_font(lb, UI_FONT_CN, 0);
-    lv_obj_set_style_text_color(lb, sel ? UI_COLOR_ON_ACCENT : UI_COLOR_CAPTION, 0);
-    lv_obj_center(lb);
-    return btn;
-}
-
-/* 圆形控制键：主键白底黑图标，次键白色 20% 底 + 白图标 */
-static lv_obj_t *make_ctrl_btn(lv_obj_t *parent, int x, int y, int size,
-                               const char *symbol, int id, bool primary)
-{
-    lv_obj_t *btn = lv_btn_create(parent);
-    lv_obj_set_size(btn, size, size);
-    lv_obj_set_pos(btn, x, y);
-    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_size(btn, 72, 44);
+    lv_obj_set_pos(btn, x, 188);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(0x101114), 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_60, 0);
+    lv_obj_set_style_radius(btn, 12, 0);
     lv_obj_set_style_border_width(btn, 0, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_set_style_pad_all(btn, 0, 0);
-    lv_obj_set_style_bg_color(btn, UI_COLOR_TEXT, 0);
-    lv_obj_set_style_bg_opa(btn, primary ? LV_OPA_COVER : LV_OPA_20, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xD6D6D6), LV_STATE_PRESSED);
-    lv_obj_set_style_bg_opa(btn, primary ? LV_OPA_COVER : LV_OPA_30, LV_STATE_PRESSED);
-    lv_obj_set_ext_click_area(btn, 4);
-    ui_theme_add_press_bounce(btn);
-    lv_obj_add_event_cb(btn, ctrl_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)id);
-
-    lv_obj_t *lb = lv_label_create(btn);
-    lv_label_set_text(lb, symbol);
-    lv_obj_set_style_text_font(lb, primary ? UI_FONT_NUM_M : UI_FONT_NUM_S, 0);
-    lv_obj_set_style_text_color(lb, primary ? UI_COLOR_ON_ACCENT : UI_COLOR_TEXT, 0);
-    lv_obj_center(lb);
+    lv_obj_add_event_cb(btn, control_cb, LV_EVENT_CLICKED, (void *)(intptr_t)intent);
+    lv_obj_t *icon = lv_label_create(btn);
+    lv_label_set_text(icon, symbol);
+    lv_obj_set_style_text_font(icon, UI_FONT_NUM_L, 0);
+    lv_obj_set_style_text_color(icon, UI_COLOR_TEXT, 0);
+    lv_obj_center(icon);
     return btn;
 }
 
 void ui_page_music_create(lv_obj_t *parent)
 {
-    /* AirPlay / 本地 Tab（纯展示，白底表示当前来源） */
-    s_tab_airplay = make_tab(parent, 12, 80, "AirPlay", true);
-    s_tab_local   = make_tab(parent, 98, 64, "本地", false);
+    s_page = parent;
+    lv_obj_set_style_bg_color(parent, lv_color_hex(0x15171C), 0);
+    lv_obj_set_style_bg_grad_color(parent, lv_color_hex(0x0B0C0E), 0);
+    lv_obj_set_style_bg_grad_dir(parent, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_opa(parent, LV_OPA_COVER, 0);
 
-    /* 整块「正在播放」区域：封面 + 曲名 + 来源 + 进度/时长，切歌时整体滑动 */
-    s_now_area = lv_obj_create(parent);
-    lv_obj_set_size(s_now_area, 296, COVER_SIZE);
-    lv_obj_set_pos(s_now_area, NOW_X, 30);
-    lv_obj_set_style_bg_opa(s_now_area, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(s_now_area, 0, 0);
-    lv_obj_set_style_pad_all(s_now_area, 0, 0);
-    lv_obj_clear_flag(s_now_area, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *shade = lv_obj_create(parent);
+    lv_obj_set_size(shade, 320, 240);
+    lv_obj_set_pos(shade, 0, 0);
+    lv_obj_set_style_bg_color(shade, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(shade, LV_OPA_30, 0);  /* 30% 黑遮罩，无逐帧模糊 */
+    lv_obj_set_style_border_width(shade, 0, 0);
+    lv_obj_set_style_pad_all(shade, 0, 0);
+    lv_obj_clear_flag(shade, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
-    /* 正方形封面卡片（参考项目 240×240 封面卡的小屏版本） */
-    s_cover = lv_obj_create(s_now_area);
-    lv_obj_set_size(s_cover, COVER_SIZE, COVER_SIZE);
-    lv_obj_set_pos(s_cover, 0, 0);
-    ui_theme_apply_card(s_cover);
-    lv_obj_set_style_clip_corner(s_cover, true, 0);
-    lv_obj_clear_flag(s_cover, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_pad_all(s_cover, 0, 0);
-    s_cover_note = lv_label_create(s_cover);
-    lv_label_set_text(s_cover_note, LV_SYMBOL_AUDIO);
-    lv_obj_set_style_text_font(s_cover_note, UI_FONT_NUM_L, 0);
-    lv_obj_set_style_text_color(s_cover_note, UI_COLOR_TEXT, 0);
-    lv_obj_center(s_cover_note);
+    s_cover_card = lv_obj_create(parent);
+    lv_obj_set_size(s_cover_card, COVER_SIZE, COVER_SIZE);
+    lv_obj_set_pos(s_cover_card, 76, 8);
+    lv_obj_set_style_radius(s_cover_card, 8, 0);
+    lv_obj_set_style_bg_color(s_cover_card, lv_color_hex(0x26292E), 0);
+    lv_obj_set_style_bg_opa(s_cover_card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_cover_card, 0, 0);
+    lv_obj_set_style_shadow_width(s_cover_card, 0, 0);
+    lv_obj_set_style_pad_all(s_cover_card, 0, 0);
+    lv_obj_set_style_clip_corner(s_cover_card, true, 0);
+    lv_obj_clear_flag(s_cover_card, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    s_cover_old = lv_img_create(s_cover_card);
+    s_cover_new = lv_img_create(s_cover_card);
+    lv_obj_center(s_cover_old);
+    lv_obj_center(s_cover_new);
+    lv_obj_add_flag(s_cover_old, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_cover_new, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_cover_card, LV_OBJ_FLAG_HIDDEN);
 
-    /* 右列：曲名 18 号白 / 来源 18 号灰 / 进度 6px / 时长 14 号 */
-    s_track_label = lv_label_create(s_now_area);
-    lv_label_set_text(s_track_label, s_tracks[0]);
-    lv_obj_set_style_text_font(s_track_label, UI_FONT_CN, 0);
-    lv_obj_set_style_text_color(s_track_label, UI_COLOR_TEXT, 0);
-    lv_obj_set_width(s_track_label, 200);
-    lv_obj_set_style_text_align(s_track_label, LV_TEXT_ALIGN_LEFT, 0);
-    lv_label_set_long_mode(s_track_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_obj_set_pos(s_track_label, 96, 2);
+    static const lv_point_t segment_points[] = { {0, 4}, {20, 4} };
+    for (int i = 0; i < SPECTRUM_COUNT; i++) {
+        int angle = i * 360 / SPECTRUM_COUNT;
+        int x = 160 + 88 * lv_trigo_sin(angle + 90) / 32768;
+        int y = 92 + 88 * lv_trigo_sin(angle) / 32768;
+        s_segments[i] = lv_line_create(parent);
+        lv_line_set_points(s_segments[i], segment_points, 2);
+        lv_obj_set_size(s_segments[i], 20, 8);
+        lv_obj_set_pos(s_segments[i], x - 10, y - 4);
+        lv_obj_set_style_line_color(s_segments[i], lv_color_hex(0x7EC8FF), 0);
+        lv_obj_set_style_line_width(s_segments[i], 3, 0);
+        lv_obj_set_style_line_rounded(s_segments[i], true, 0);
+        lv_obj_set_style_transform_angle(s_segments[i], (angle + 90) * 10, 0);
+        lv_obj_add_flag(s_segments[i], LV_OBJ_FLAG_HIDDEN);
 
-    s_src_label = lv_label_create(s_now_area);
-    lv_label_set_text(s_src_label, "iPhone 投放");
-    lv_obj_set_style_text_font(s_src_label, UI_FONT_CN, 0);
-    lv_obj_set_style_text_color(s_src_label, UI_COLOR_CAPTION, 0);
-    lv_obj_set_pos(s_src_label, 96, 26);
+        s_bars[i] = lv_obj_create(parent);
+        lv_obj_set_size(s_bars[i], 12, 16);
+        lv_obj_set_pos(s_bars[i], 88 + i * 22, 160);
+        lv_obj_set_style_radius(s_bars[i], 6, 0);
+        lv_obj_set_style_bg_color(s_bars[i], lv_color_hex(0x7EC8FF), 0);
+        lv_obj_set_style_bg_opa(s_bars[i], 100, 0);
+        lv_obj_set_style_border_width(s_bars[i], 0, 0);
+        lv_obj_set_style_pad_all(s_bars[i], 0, 0);
+        lv_obj_clear_flag(s_bars[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    }
 
-    s_bar = lv_bar_create(s_now_area);
-    lv_obj_set_size(s_bar, 200, 6);
-    lv_obj_set_pos(s_bar, 96, 56);
-    lv_bar_set_range(s_bar, 0, TRACK_LEN_S);
-    lv_obj_set_style_bg_color(s_bar, UI_COLOR_TRACK, LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(s_bar, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_radius(s_bar, 3, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(s_bar, UI_COLOR_ACCENT, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_opa(s_bar, LV_OPA_COVER, LV_PART_INDICATOR);
-    lv_obj_set_style_radius(s_bar, 3, LV_PART_INDICATOR);
+    make_control(parent, 52, LV_SYMBOL_PREV, INTENT_MUSIC_PREV);
+    lv_obj_t *play = make_control(parent, 124, LV_SYMBOL_PLAY, INTENT_MUSIC_TOGGLE);
+    s_play_icon = lv_obj_get_child(play, 0);
+    make_control(parent, 196, LV_SYMBOL_NEXT, INTENT_MUSIC_NEXT);
 
-    s_time_label = lv_label_create(s_now_area);
-    lv_obj_set_style_text_font(s_time_label, UI_FONT_NUM_XS, 0);
-    lv_obj_set_style_text_color(s_time_label, UI_COLOR_CAPTION, 0);
-    lv_obj_set_pos(s_time_label, 96, 64);
-    refresh_time();
-
-    /* 播放控制 ⏮ ⏯ ⏭：中间主键 52，两侧 40，点击区各外扩 10 */
-    make_ctrl_btn(parent, 70,  126, 40, LV_SYMBOL_PREV, 0, false);
-    lv_obj_t *play_btn = make_ctrl_btn(parent, 134, 120, 52, LV_SYMBOL_PLAY, 1, true);
-    s_play_btn_label = lv_obj_get_child(play_btn, 0);
-    make_ctrl_btn(parent, 210, 126, 40, LV_SYMBOL_NEXT, 2, false);
-
-    /* 音量行：图标 + 细滑条 + 数值（任何通道改音量这里都跟着动） */
-    lv_obj_t *vol_icon = lv_label_create(parent);
-    lv_label_set_text(vol_icon, LV_SYMBOL_VOLUME_MAX);
-    lv_obj_set_style_text_font(vol_icon, UI_FONT_NUM_XS, 0);
-    lv_obj_set_style_text_color(vol_icon, UI_COLOR_CAPTION, 0);
-    lv_obj_set_pos(vol_icon, 12, 175);
-
-    s_vol_slider = lv_slider_create(parent);
-    lv_obj_set_size(s_vol_slider, 196, 6);
-    lv_obj_set_pos(s_vol_slider, 32, 181);
-    lv_slider_set_range(s_vol_slider, 0, 100);
-    lv_slider_set_value(s_vol_slider, s_volume, LV_ANIM_OFF);
-    ui_theme_apply_slider(s_vol_slider);
-    lv_obj_add_event_cb(s_vol_slider, vol_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
-
-    s_vol_label = lv_label_create(parent);
-    lv_label_set_text_fmt(s_vol_label, "%d", s_volume);
-    lv_obj_set_style_text_font(s_vol_label, UI_FONT_NUM_XS, 0);
-    lv_obj_set_style_text_color(s_vol_label, UI_COLOR_CAPTION, 0);
-    lv_obj_set_pos(s_vol_label, 240, 175);
-
-    lv_timer_create(progress_timer_cb, 1000, NULL);
+    s_voice_panel = lv_obj_create(parent);
+    lv_obj_set_size(s_voice_panel, 320, 48);
+    lv_obj_set_pos(s_voice_panel, 0, 240);
+    lv_obj_set_style_bg_color(s_voice_panel, lv_color_hex(0x15171C), 0);
+    lv_obj_set_style_bg_opa(s_voice_panel, LV_OPA_90, 0);
+    lv_obj_set_style_radius(s_voice_panel, 16, 0);
+    lv_obj_set_style_border_width(s_voice_panel, 0, 0);
+    lv_obj_set_style_pad_all(s_voice_panel, 0, 0);
+    lv_obj_clear_flag(s_voice_panel, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    for (int i = 0; i < SPECTRUM_COUNT; i++) {
+        s_voice_bars[i] = lv_obj_create(s_voice_panel);
+        lv_obj_set_size(s_voice_bars[i], 7, 5);
+        lv_obj_set_pos(s_voice_bars[i], 115 + i * 14, 31);
+        lv_obj_set_style_radius(s_voice_bars[i], 4, 0);
+        lv_obj_set_style_bg_color(s_voice_bars[i], UI_COLOR_LISTEN, 0);
+        lv_obj_set_style_border_width(s_voice_bars[i], 0, 0);
+        lv_obj_set_style_pad_all(s_voice_bars[i], 0, 0);
+        lv_obj_clear_flag(s_voice_bars[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    }
+    lv_obj_add_flag(s_voice_panel, LV_OBJ_FLAG_HIDDEN);
+    lv_timer_create(voice_timer_cb, 60, NULL);
 }
+
+void ui_page_music_set_playing(bool playing)
+{
+    s_playing = playing;
+    if (s_play_icon) lv_label_set_text(s_play_icon, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+    spectrum_refresh();
+}
+
+void ui_page_music_next_track(void)
+{
+    s_track_idx = (s_track_idx + 1) % 5;
+    background_to_palette(s_demo_palettes[s_track_idx]);
+}
+
+void ui_page_music_prev_track(void)
+{
+    s_track_idx = (s_track_idx + 4) % 5;
+    background_to_palette(s_demo_palettes[s_track_idx]);
+}
+
+void ui_page_music_set_volume(int vol) { s_volume = vol; (void)s_volume; }
+void ui_page_music_set_airplay(bool active)
+{
+    s_airplay = active;
+    if (!active) ui_page_music_set_artwork(NULL);
+}
+void ui_page_music_set_meta(const char *text) { (void)text; /* v3 曲名省略，避免文字抢封面 */ }
+void ui_page_music_set_progress(int pos_sec, int dur_sec) { (void)pos_sec; (void)dur_sec; }

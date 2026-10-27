@@ -2,13 +2,13 @@ idf_component_register(SRCS "wifi_net.c" "main.c" "esp32_s3_szp.c" "font_alipuhu
                             "ui_theme.c" "ui_status_bar.c" "ui_pages.c"
                             "ui_page_home.c" "ui_page_chat.c" "ui_page_music.c"
                             "ui_page_device.c" "ui_page_settings.c" "ui_fonts.c" "ui_mascot.c"
+                            "ui_face.c" "ui_screensaver.c" "audio_visual.c"
                             "ui_alert.c" "ui_toast.c" "ui_effects.c" "ui_intent.c"
                             "tone_gen.c" "gesture.c" "audio_out.c" "orientation.c"
                     INCLUDE_DIRS ".")
 
 # 18 号中文 binfont 嵌进应用镜像（Flash），运行时由 ui_fonts.c 的内存 lv_fs 读取。
-# 不建 SPIFFS 分区，字体也不占内部 RAM 的位图空间；符号名 _binary_UI_FONT_18_bin_*。
 target_add_binary_data(${COMPONENT_LIB} "fonts/UI_FONT_18.bin" BINARY)
 
-# 看板娘 120×120 JPEG（4.9KB），启动时 esp_jpeg 解码到 PSRAM。
+# 旧 mascot 代码仅为兼容保留编译，不再初始化、解码或挂到任何页面。
 target_add_binary_data(${COMPONENT_LIB} "assets/mascot_120.jpg" BINARY)

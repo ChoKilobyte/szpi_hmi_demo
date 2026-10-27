@@ -9,12 +9,20 @@
 
 #include <stddef.h>
 
+static led_audio_analytics_cb_t s_analytics_cb;
+
 void led_init(void) {}
+
+void led_audio_set_analytics_cb(led_audio_analytics_cb_t cb)
+{
+    s_analytics_cb = cb;
+}
 
 void led_audio_feed(const int16_t *pcm, size_t stereo_samples)
 {
-    (void)pcm;
-    (void)stereo_samples;
+    if (s_analytics_cb && pcm) {
+        s_analytics_cb(pcm, stereo_samples);
+    }
 }
 
 void led_set_error(bool error)

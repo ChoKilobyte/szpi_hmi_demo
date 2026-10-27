@@ -14,13 +14,15 @@
 #include "esp32_s3_szp.h"
 #include "ui_intent.h"
 #include "ui_fonts.h"
-#include "ui_mascot.h"
 #include "ui_theme.h"
-#include "ui_status_bar.h"
+#include "ui_face.h"
+#include "ui_screensaver.h"
+#include "ui_page_music.h"
+#include "audio_visual.h"
+#include "led.h"
 #include "ui_pages.h"
 #include "ui_alert.h"
 #include "ui_toast.h"
-#include "ui_page_settings.h"
 #include "tone_gen.h"
 #include "gesture.h"
 #include "wifi_net.h"
@@ -48,12 +50,13 @@ static ui_state_t s_state = UI_STATE_IDLE;
 static int s_volume = 70;
 static int s_brightness = 100;
 static bool s_music_playing = false;
+static bool s_screensaver = false;
 
 /*---------------- 流程定时器（超时把意图投回总线，状态机全在路由器一处） ----------------*/
 static esp_timer_handle_t s_listen_timer;   // 聆听 5s
 static esp_timer_handle_t s_think_timer;    // 思考 1.5s
 static esp_timer_handle_t s_speak_timer;    // 播报 1.6s（合成旋律时长）
-static esp_timer_handle_t s_dev_timer[3];   // 设备开关 0.5s 模拟回执
+static esp_timer_handle_t s_dev_timer[4];   // 设备开关 0.5s 模拟回执
 
 static void timer_cb_listen(void *arg) { (void)arg; intent_post(INTENT_T_LISTEN_END, 0); }
 static void timer_cb_think(void *arg)  { (void)arg; intent_post(INTENT_T_THINK_END, 0); }
@@ -72,7 +75,7 @@ static void timers_init(void)
     ESP_ERROR_CHECK(esp_timer_create(&a1, &s_listen_timer));
     ESP_ERROR_CHECK(esp_timer_create(&a2, &s_think_timer));
     ESP_ERROR_CHECK(esp_timer_create(&a3, &s_speak_timer));
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         const esp_timer_create_args_t ad = { .callback = timer_cb_dev, .arg = (void *)(intptr_t)i, .name = "dev" };
         ESP_ERROR_CHECK(esp_timer_create(&ad, &s_dev_timer[i]));
     }
@@ -209,6 +212,79 @@ typedef struct {
 } artwork_req_t;
 
 static QueueHandle_t s_artwork_q = NULL;
+static volatile int s_artwork_latest_version;
+
+/* 在解码任务里一次性取 6 个色相桶中出现最多的 3 色；只抽样约 24×24 点，
+ * 不在 LVGL 线程跑取色，更不做逐帧模糊。 */
+static void artwork_extract_palette(ui_artwork_t *art)
+{
+    typedef struct { uint32_t r, g, b, count; } color_bin_t;
+    color_bin_t bins[6] = {0};
+    const uint8_t *pixels = art->img.data;
+    int w = art->img.header.w, h = art->img.header.h;
+    int step_x = w > 24 ? w / 24 : 1;
+    int step_y = h > 24 ? h / 24 : 1;
+    for (int y = 0; y < h; y += step_y) {
+        for (int x = 0; x < w; x += step_x) {
+            const uint8_t *p = pixels + (y * w + x) * 2;
+            uint16_t v = ((uint16_t)p[0] << 8) | p[1];  /* 解码器已按 LVGL 要求换字节 */
+            int r = ((v >> 11) & 0x1F) * 255 / 31;
+            int g = ((v >> 5) & 0x3F) * 255 / 63;
+            int b = (v & 0x1F) * 255 / 31;
+            int max = r > g ? (r > b ? r : b) : (g > b ? g : b);
+            int min = r < g ? (r < b ? r : b) : (g < b ? g : b);
+            int bin = 0;
+            if (max - min > 24 && max > 0) {
+                int hue;
+                if (max == r) hue = 60 * (g - b) / (max - min);
+                else if (max == g) hue = 120 + 60 * (b - r) / (max - min);
+                else hue = 240 + 60 * (r - g) / (max - min);
+                if (hue < 0) hue += 360;
+                bin = hue / 60;
+            }
+            bins[bin].r += r;
+            bins[bin].g += g;
+            bins[bin].b += b;
+            bins[bin].count++;
+        }
+    }
+
+    for (int slot = 0; slot < 3; slot++) {
+        int best = -1;
+        for (int i = 0; i < 6; i++) {
+            if (bins[i].count && (best < 0 || bins[i].count > bins[best].count)) best = i;
+        }
+        if (best < 0) {
+            /* 单色封面用同色的明暗层次补足渐变，不引入与封面无关的高饱和色。 */
+            uint32_t base = art->palette[0];
+            int factor = slot == 1 ? 55 : 110;
+            int r = ((base >> 16) & 0xFF) * factor / 100;
+            int g = ((base >> 8) & 0xFF) * factor / 100;
+            int b = (base & 0xFF) * factor / 100;
+            art->palette[slot] = (r << 16) | (g << 8) | b;
+            continue;
+        }
+        int r = bins[best].r / bins[best].count;
+        int g = bins[best].g / bins[best].count;
+        int b = bins[best].b / bins[best].count;
+        bins[best].count = 0;
+        int max = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        int min = r < g ? (r < b ? r : b) : (g < b ? g : b);
+        /* 氛围色最高亮度 170，过亮封面也不会把白底烧到 SPI 屏上。 */
+        if (max > 170) {
+            r = r * 170 / max; g = g * 170 / max; b = b * 170 / max;
+            max = 170; min = r < g ? (r < b ? r : b) : (g < b ? g : b);
+        }
+        /* 限制过饱和度：灰轴不动，只压缩 chroma，保留封面色相。 */
+        if (max - min > 145) {
+            int mean = (r + g + b) / 3;
+            r = mean + (r - mean) * 145 / (max - min);
+            g = mean + (g - mean) * 145 / (max - min);
+            b = mean + (b - mean) * 145 / (max - min);
+        }
+        art->palette[slot] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+    }
+}
 
 static void artwork_decode_task(void *arg)
 {
@@ -240,7 +316,7 @@ static void artwork_decode_task(void *arg)
             .flags.swap_color_bytes = 1,
         };
 
-        /* 选缩放：从 1:1 往 1/8 找第一个能塞进 128×128 的档位（保证清晰度） */
+        /* 选缩放：从 1:1 往 1/8 找第一个能塞进 168×168 的档位（保证清晰度） */
         static const esp_jpeg_image_scale_t scales[] = {
             JPEG_IMAGE_SCALE_0, JPEG_IMAGE_SCALE_1_2,
             JPEG_IMAGE_SCALE_1_4, JPEG_IMAGE_SCALE_1_8,
@@ -253,7 +329,7 @@ static void artwork_decode_task(void *arg)
             cfg.out_scale = scales[i];
             esp_jpeg_image_output_t inf = {0};
             if (esp_jpeg_get_image_info(&cfg, &inf) != ESP_OK) continue;
-            if (inf.width > 128 || inf.height > 128) continue;
+            if (inf.width > 168 || inf.height > 168) continue;
             pick = inf;
             pick_scale = scales[i];
             err = ESP_OK;
@@ -290,22 +366,30 @@ static void artwork_decode_task(void *arg)
             continue;
         }
 
-        lv_img_dsc_t *dsc = calloc(1, sizeof(*dsc));
-        if (dsc == NULL) {
+        ui_artwork_t *art = calloc(1, sizeof(*art));
+        if (art == NULL) {
             heap_caps_free(rgb);
             continue;
         }
-        dsc->header.cf = LV_IMG_CF_TRUE_COLOR;
-        dsc->header.w = info.width;
-        dsc->header.h = info.height;
-        dsc->data_size = info.output_len;
-        dsc->data = rgb;
+        art->img.header.cf = LV_IMG_CF_TRUE_COLOR;
+        art->img.header.w = info.width;
+        art->img.header.h = info.height;
+        art->img.data_size = info.output_len;
+        art->img.data = rgb;
+        if (req.version != s_artwork_latest_version) {
+            heap_caps_free(rgb);       /* 换曲/会话结束后到达的过期封面直接丢弃 */
+            free(art);
+            continue;
+        }
+        artwork_extract_palette(art);
 
-        ESP_LOGI(TAG, "封面解码完成：%ux%u（%zu B RGB565），投给音乐页",
-                 info.width, info.height, info.output_len);
-        if (!ui_post_evt2(UI_EVT_MUSIC_ARTWORK, (int)(intptr_t)dsc, req.version, NULL)) {
+        ESP_LOGI(TAG, "封面解码完成：%ux%u（%zu B RGB565），代表色 #%06lx/#%06lx/#%06lx",
+                 info.width, info.height, info.output_len,
+                 (unsigned long)art->palette[0], (unsigned long)art->palette[1],
+                 (unsigned long)art->palette[2]);
+        if (!ui_post_evt2(UI_EVT_MUSIC_ARTWORK, (int)(intptr_t)art, req.version, NULL)) {
             heap_caps_free(rgb);
-            free(dsc);
+            free(art);
         }
     }
 }
@@ -315,12 +399,16 @@ static void airplay_on_event(airplay_evt_t evt, int value, int value2, const cha
 {
     switch (evt) {
     case AIRPLAY_EVT_SESSION_BEGIN: intent_post(INTENT_AIRPLAY_BEGIN, 0); break;
-    case AIRPLAY_EVT_SESSION_END:   intent_post(INTENT_AIRPLAY_END, 0); break;
+    case AIRPLAY_EVT_SESSION_END:
+        s_artwork_latest_version++;
+        intent_post(INTENT_AIRPLAY_END, 0);
+        break;
     case AIRPLAY_EVT_PLAYING:       intent_post(INTENT_AIRPLAY_PLAYING, 1); break;
     case AIRPLAY_EVT_PAUSED:        intent_post(INTENT_AIRPLAY_PLAYING, 0); break;
     case AIRPLAY_EVT_METADATA:      intent_post_text(INTENT_AIRPLAY_META, 0, text); break;
     case AIRPLAY_EVT_PROGRESS:      intent_post2(INTENT_AIRPLAY_PROGRESS, value, value2); break;
     case AIRPLAY_EVT_ARTWORK:
+        s_artwork_latest_version = value2;
         if (s_artwork_q) {
             artwork_req_t req = { .len = value, .version = value2 };
             if (xQueueSend(s_artwork_q, &req, 0) != pdTRUE) {
@@ -424,6 +512,7 @@ static void airplay_volume_task(void *arg)
 
 static void airplay_init(void)
 {
+    led_audio_set_analytics_cb(audio_visual_airplay_feed);
     /* 仲裁层补一次初始化（app_main 开头已建好互斥锁，这里幂等） */
     ESP_ERROR_CHECK(audio_out_init());
 
@@ -459,8 +548,8 @@ static void enter_listening(void)
 {
     s_state = UI_STATE_LISTENING;
     ui_post_evt(UI_EVT_STATE, s_state, NULL);
-    ui_post_evt(UI_EVT_NAV, UI_PAGE_CHAT, NULL);     // 聊天页弹出
-    ui_post_evt(UI_EVT_RIPPLE, 0, NULL);             // 绿色波纹
+    ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);           // 唤醒退出屏保
+    ui_post_evt(UI_EVT_RIPPLE, 0, NULL);             // 绿色涟漪，不切页、不停音乐
     tone_play(TONE_DING);                            // “叮”
     mic_rms_start();                                 // 真实麦克风 RMS → 音量条
     arm(s_listen_timer, 5000);                       // 5s 静默窗口
@@ -469,7 +558,7 @@ static void enter_listening(void)
 static void alert_dismiss(void)
 {
     tone_stop();
-    pa_en(0);
+    if (!audio_out_airplay_active()) pa_en(0);
     ui_post_evt(UI_EVT_ALERT_HIDE, 0, NULL);
     s_state = UI_STATE_IDLE;
     ui_post_evt(UI_EVT_STATE, s_state, NULL);
@@ -515,7 +604,8 @@ static void intent_router(const intent_t *it)
         if (s_state != UI_STATE_THINKING) break;
         s_state = UI_STATE_SPEAKING;
         ui_post_evt(UI_EVT_STATE, s_state, NULL);
-        ui_post_evt(UI_EVT_CHAT_ADD_AI, 0, "爸爸，现在体感29度，比较热，空调已开。");
+        ui_post_evt(UI_EVT_SUBTITLE, 0, "空调已开");
+        ui_post_evt(UI_EVT_EMOTION, 0, "happy");
         tone_play(TONE_TTS);                          // 合成旋律当 TTS
         arm(s_speak_timer, 1600);
         ESP_LOGI(TAG, "-> SPEAKING");
@@ -539,9 +629,12 @@ static void intent_router(const intent_t *it)
 
     case INTENT_FLIP_UP:
     case INTENT_PICKUP:
-        bsp_display_brightness_set(s_brightness);     // 背光恢复
+        s_screensaver = false;
+        bsp_display_brightness_set(s_brightness);     // 背光恢复/拿起退出屏保
+        ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);
         if (it->type == INTENT_FLIP_UP) {
             tone_set_muted(false);
+            if (audio_out_airplay_active()) pa_en(1);
             ui_post_evt(UI_EVT_TOAST, 0, "取消静音");
         }
         break;
@@ -591,6 +684,9 @@ static void intent_router(const intent_t *it)
         break;
 
     case INTENT_ALERT_DEMO:
+        s_screensaver = false;
+        bsp_display_brightness_set(s_brightness);
+        ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);
         mic_rms_stop();
         esp_timer_stop(s_listen_timer);
         esp_timer_stop(s_think_timer);
@@ -628,7 +724,7 @@ static void intent_router(const intent_t *it)
         s_brightness = it->payload;
         if (s_brightness < 10) s_brightness = 10;
         if (s_brightness > 100) s_brightness = 100;
-        bsp_display_brightness_set(s_brightness);     // 真实调 LEDC 背光
+        if (!s_screensaver) bsp_display_brightness_set(s_brightness); // 真实调 LEDC 背光
         break;
 
     case INTENT_IDENTITY_SET:
@@ -641,8 +737,23 @@ static void intent_router(const intent_t *it)
         break;
 
     case INTENT_DEVICE_TOGGLE:
+        if (it->payload < 0 || it->payload >= 4) break;
         ui_post_evt(UI_EVT_DEVICE_SPIN, it->payload, NULL);
         arm(s_dev_timer[it->payload], 500);           // 0.5s 模拟回执
+        break;
+
+    case INTENT_EMOTION:
+        ui_post_evt(UI_EVT_EMOTION, 0, it->text);     // 小智协议字符串直达表情映射
+        break;
+
+    case INTENT_SCREENSAVER_ENTER:
+        s_screensaver = true;
+        bsp_display_brightness_set(25);               // 屏保可读但显著降亮
+        break;
+
+    case INTENT_SCREENSAVER_EXIT:
+        s_screensaver = false;
+        bsp_display_brightness_set(s_brightness);
         break;
 
     /*---------------- 网络：Wi-Fi 状态与 SNTP 对时 ----------------*/
@@ -672,9 +783,8 @@ static void intent_router(const intent_t *it)
     /*---------------- AirPlay 会话（airplay_esp32 组件经 airplay_on_event 投递） ----------------*/
     case INTENT_AIRPLAY_BEGIN:
         s_music_playing = true;
-        ui_post_evt(UI_EVT_AIRPLAY, 1, NULL);         // 来源行「已连接」+ 状态色变紫
+        ui_post_evt(UI_EVT_AIRPLAY, 1, NULL);
         ui_post_evt(UI_EVT_MUSIC_PLAYING, 1, NULL);
-        ui_post_evt(UI_EVT_NAV, UI_PAGE_MUSIC, NULL);
         ui_post_evt(UI_EVT_TOAST, 0, "已连接");
         ESP_LOGI(TAG, "airplay session begin");
         break;
@@ -683,7 +793,6 @@ static void intent_router(const intent_t *it)
         s_music_playing = false;
         ui_post_evt(UI_EVT_AIRPLAY, 0, NULL);
         ui_post_evt(UI_EVT_MUSIC_PLAYING, 0, NULL);
-        ui_post_evt(UI_EVT_NAV, UI_PAGE_HOME, NULL);  // 会话结束回主页
         ui_post_evt(UI_EVT_TOAST, 0, "已断开");
         audio_out_set_hw_volume(s_volume);            // 硬件音量回到本机单一数据源
         ESP_LOGI(TAG, "airplay session end");
@@ -775,21 +884,18 @@ void app_main(void)
     /* 2. 显示 + LVGL（esp_lvgl_port） */
     bsp_lvgl_start();
 
-    /* 看板娘图片只解码一次：RGB565 缓冲放 PSRAM，不创建 LVGL 对象 */
-    ui_mascot_asset_init();
-
     /* 3. UI（LVGL 单线程纪律：建控件在 lvgl_port_lock 内） */
     if (lvgl_port_lock(0)) {
         ui_fonts_init();          /* 18 号中文字库 → ui_font_cn()；失败自动退回全字库 */
         ui_theme_init();
         lv_obj_t *scr = lv_scr_act();
-        ui_status_bar_create(scr);
-        ui_pages_create(scr);
+        ui_pages_create(scr);             // 小安 → 音乐 → 设备，三页不循环
+        ui_face_status_create();          // layer_top 全局小脸 + 4px 状态弧
+        ui_screensaver_create();          // 独立时钟屏保层，不占页号
         ui_alert_init();
         ui_toast_init();
-        ui_page_settings_set_auto_rotate(orientation_get_auto());  // 开关初值与 NVS 一致
-        ui_page_settings_set_orient_calibrated(orientation_is_calibrated());
-        ui_intent_start_drain();          // ui_evt 由 LVGL 任务 drain
+        ui_intent_start_drain();
+        ui_post_evt(UI_EVT_NET_STATE, 0, "");          // ui_evt 由 LVGL 任务 drain
         ESP_LOGI(TAG, "[mem] ui built: internal=%u B (largest %u B) PSRAM=%u B",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),

@@ -9,6 +9,7 @@
 #include "esp_heap_caps.h"
 #include "esp32_s3_szp.h"
 #include "audio_out.h"
+#include "audio_visual.h"
 
 /*
  * 合成约定：16000Hz / 16bit / 双声道（L=R 复制，I2S 恒定立体声槽位，免来回重配时钟）。
@@ -91,6 +92,7 @@ static void tone_run(const tone_def_t *def)
                     buf[2 * i]     = (int16_t)v;   // L
                     buf[2 * i + 1] = (int16_t)v;   // R
                 }
+                audio_visual_tone_feed(buf, n);   /* 输出音量 → 嘴型/蓝色状态弧 */
                 size_t written = 0;
                 /* 经仲裁层写 I2S：AirPlay 会话期间返回错误 → 本次提示音直接放弃 */
                 if (audio_out_write_tone(buf, n * 2 * sizeof(int16_t), &written,
@@ -119,8 +121,8 @@ static void tone_task(void *arg)
     int cmd;
     for (;;) {
         if (xQueueReceive(s_tone_q, &cmd, portMAX_DELAY) != pdTRUE) continue;
-        if (cmd < 0) {   // 停止
-            pa_en(0);
+        if (cmd < 0) {   // 停止；AirPlay 活跃时绝不能误关它的 PA
+            if (!audio_out_airplay_active()) pa_en(0);
             continue;
         }
         if (s_muted) continue;            // 翻转静音中：不出声
