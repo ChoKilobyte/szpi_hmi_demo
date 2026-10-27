@@ -942,6 +942,16 @@ static void intent_router(const intent_t *it)
     }
 }
 
+/*---------------- 真机帧率实测（CONFIG_LV_USE_PERF_MONITOR 开时启用） ----------------*/
+#if CONFIG_LV_USE_PERF_MONITOR
+static void fps_log_cb(void *arg)
+{
+    (void)arg;
+    ESP_LOGI("perf", "fps_5s=%u", (unsigned)lv_refr_get_fps_avg());
+    lv_refr_reset_fps_counter();   /* 读数后清零，下一次输出=最近 5s 窗口均值 */
+}
+#endif
+
 /*---------------- 入口 ----------------*/
 
 void app_main(void)
@@ -1016,6 +1026,14 @@ void app_main(void)
 #if HMI_UI_STRESS
     xTaskCreatePinnedToCore(ui_stress_task, "ui_stress", 4096, NULL, 2, NULL, HMI_UI_CORE);
     ESP_LOGI(TAG, "UI stress test enabled (60 page switches)");
+#endif
+
+#if CONFIG_LV_USE_PERF_MONITOR
+    /* 真机帧率实测：每 5s 串口输出一次 LVGL 平均帧率 */
+    const esp_timer_create_args_t fargs = { .callback = fps_log_cb, .name = "fpslog" };
+    esp_timer_handle_t s_fps_timer;
+    ESP_ERROR_CHECK(esp_timer_create(&fargs, &s_fps_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(s_fps_timer, 5 * 1000 * 1000));
 #endif
     /* 7. 意图路由主循环 */
     intent_t it;
