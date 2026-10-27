@@ -149,6 +149,11 @@ bool ui_post_evt2(ui_evt_type_t type, int arg1, int arg2, const char *text);
 /* UI 建好后调用：创建 drain 定时器（此后 ui_evt 才会被执行） */
 void ui_intent_start_drain(void);
 
+/* AirPlay 封面版本由回调线程更新，解码任务和 LVGL dispatch 共同校验。 */
+void ui_artwork_version_set(int version);
+void ui_artwork_version_next(void);
+bool ui_artwork_version_is_current(int version);
+
 #ifdef __cplusplus
 }
 #endif

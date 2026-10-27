@@ -60,7 +60,11 @@ static void card_event_cb(lv_event_t *e)
     } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         card_zoom(s_card[id], 240, 256, 140);
     } else if (code == LV_EVENT_CLICKED) {
-        intent_post(INTENT_DEVICE_TOGGLE, id);     /* 成功状态等待后端 ACK */
+        if (s_online) {
+            intent_post(INTENT_DEVICE_TOGGLE, id); /* 成功状态等待后端 ACK */
+        } else {
+            ui_post_evt(UI_EVT_TOAST, 0, "离线不可用");
+        }
     }
 }
 
@@ -97,6 +101,7 @@ void ui_page_device_set_online(bool online)
     s_online = online;
     for (int i = 0; i < DEV_COUNT; i++) {
         lv_obj_set_style_opa(s_card[i], online ? LV_OPA_COVER : LV_OPA_60, 0);
+        if (!online) lv_obj_add_flag(s_pending[i], LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -108,8 +113,8 @@ void ui_page_device_create(lv_obj_t *parent)
     for (int i = 0; i < DEV_COUNT; i++) {
         int col = i % 2, row = i / 2;
         s_card[i] = lv_btn_create(parent);
-        lv_obj_set_size(s_card[i], 146, 104);
-        lv_obj_set_pos(s_card[i], 10 + col * 154, 10 + row * 112);
+        lv_obj_set_size(s_card[i], 128, 104);
+        lv_obj_set_pos(s_card[i], 10 + col * 134, 10 + row * 112);
         lv_obj_set_style_radius(s_card[i], 18, 0);
         lv_obj_set_style_border_width(s_card[i], 0, 0);
         lv_obj_set_style_shadow_width(s_card[i], 0, 0);

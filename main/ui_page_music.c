@@ -47,6 +47,7 @@ static cover_zoom_ctx_t s_new_zoom;
 static struct {
     uint32_t from[2];
     uint32_t to[2];
+    uint32_t last_frame_tick;
 } s_bg_anim;
 
 static int clamp100(int value)
@@ -65,6 +66,11 @@ static void art_free(ui_artwork_t *art)
     if (art == NULL) return;
     free((void *)art->img.data);
     free(art);
+}
+
+void ui_page_music_release_artwork(void *artwork)
+{
+    art_free((ui_artwork_t *)artwork);
 }
 
 static int art_base_zoom(const ui_artwork_t *art)
@@ -130,6 +136,12 @@ static uint32_t palette_mix(uint32_t from, uint32_t to, int value, int duration)
 static void bg_anim_exec(void *var, int32_t value)
 {
     (void)var;
+    uint32_t now = lv_tick_get();
+    if (value < BG_ANIM_MS && s_bg_anim.last_frame_tick != 0 &&
+        lv_tick_elaps(s_bg_anim.last_frame_tick) < 66) {
+        return;                         /* 全页渐变最多约 15fps，末帧必须落地 */
+    }
+    s_bg_anim.last_frame_tick = now;
     uint32_t top = palette_mix(s_bg_anim.from[0], s_bg_anim.to[0], value, BG_ANIM_MS);
     uint32_t bottom = palette_mix(s_bg_anim.from[1], s_bg_anim.to[1], value, BG_ANIM_MS);
     lv_obj_set_style_bg_color(s_page, lv_color_hex(top), 0);
@@ -144,6 +156,7 @@ static void background_to_palette(const uint32_t palette[3])
     s_bg_anim.from[1] = lv_color_to32(lv_obj_get_style_bg_grad_color(s_page, 0));
     s_bg_anim.to[0] = top;
     s_bg_anim.to[1] = bottom;
+    s_bg_anim.last_frame_tick = 0;
     lv_anim_del(s_page, bg_anim_exec);
     lv_anim_t a;
     lv_anim_init(&a);

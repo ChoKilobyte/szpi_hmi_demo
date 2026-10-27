@@ -9,7 +9,7 @@
 
 #define FACE_ANIM_MS       250
 #define FACE_RING_MARGIN   8
-#define FACE_TIMER_MS      40
+#define FACE_TIMER_MS      60       /* 状态弧/思考轨道限制到约 17fps */
 
 /* 参数全部按圆脸直径的百分比描述，同一表驱动 32/64/144px 三种尺寸。 */
 typedef struct {
@@ -52,7 +52,8 @@ typedef struct {
     face_params_t cur;
     face_params_t from;
     face_params_t to;
-    ui_face_emotion_t emotion;
+    ui_face_emotion_t desired_emotion;  /* 协议期望情绪，离线时不覆盖 */
+    ui_face_emotion_t display_emotion;  /* 实际显示情绪，离线强制 SLEEPY */
     ui_state_t voice;
     int mic_rms;
     int output_rms;
@@ -71,7 +72,7 @@ static int pct(int size, int value)
 static void face_render(face_ctx_t *ctx)
 {
     int blink_h = ctx->cur.eye_h;
-    if (ctx->blink_pct > 0 && ctx->emotion != UI_FACE_SLEEPY) {
+    if (ctx->blink_pct > 0 && ctx->display_emotion != UI_FACE_SLEEPY) {
         blink_h = blink_h * (100 - ctx->blink_pct) / 100;
         if (blink_h < 2) blink_h = 2;
     }
@@ -177,10 +178,10 @@ void ui_face_set_emotion(lv_obj_t *face, const char *emotion)
     if (face == NULL) return;
     face_ctx_t *ctx = (face_ctx_t *)lv_obj_get_user_data(face);
     if (ctx == NULL) return;
-    ctx->emotion = emotion_from_string(emotion);
-    ui_face_emotion_t shown = ctx->online ? ctx->emotion : UI_FACE_SLEEPY;
+    ctx->desired_emotion = emotion_from_string(emotion);
+    ctx->display_emotion = ctx->online ? ctx->desired_emotion : UI_FACE_SLEEPY;
     ctx->from = ctx->cur;
-    ctx->to = s_emotions[shown];
+    ctx->to = s_emotions[ctx->display_emotion];
     lv_anim_del(ctx, emotion_exec);       /* 新情绪覆盖旧情绪，从当前属性接续 */
     lv_anim_t a;
     lv_anim_init(&a);
@@ -190,6 +191,20 @@ void ui_face_set_emotion(lv_obj_t *face, const char *emotion)
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
     lv_anim_set_exec_cb(&a, emotion_exec);
     lv_anim_start(&a);
+}
+
+static bool face_visible(const face_ctx_t *ctx)
+{
+    const lv_obj_t *obj = ctx->root;
+    while (obj) {
+        if (lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN)) return false;
+        obj = lv_obj_get_parent(obj);
+    }
+
+    /* 三页只是上下移动，并没有 hidden 标志；屏幕外的大脸也不必刷新。 */
+    lv_area_t coords;
+    lv_obj_get_coords(ctx->root, &coords);
+    return coords.x2 >= 0 && coords.y2 >= 0 && coords.x1 < 320 && coords.y1 < 240;
 }
 
 static void blink_exec(void *var, int32_t value)
@@ -220,6 +235,7 @@ static lv_color_t voice_color(ui_state_t state)
 static void face_tick(lv_timer_t *timer)
 {
     face_ctx_t *ctx = (face_ctx_t *)timer->user_data;
+    if (!face_visible(ctx)) return;
     int64_t now_ms = esp_timer_get_time() / 1000;
 
     /* 随机眨眼平均约 4.5s；每次完成后重新抽取 3.5–5.5s。 */
@@ -291,7 +307,10 @@ static void face_tick(lv_timer_t *timer)
 
 static void body_breath_exec(void *var, int32_t value)
 {
-    lv_obj_set_style_transform_zoom((lv_obj_t *)var, (lv_coord_t)value, 0);
+    lv_obj_t *body = (lv_obj_t *)var;
+    face_ctx_t *ctx = (face_ctx_t *)lv_obj_get_user_data(lv_obj_get_parent(body));
+    if (ctx && !face_visible(ctx)) return;
+    lv_obj_set_style_transform_zoom(body, (lv_coord_t)value, 0);
 }
 
 static void face_deleted(lv_event_t *e)
@@ -307,7 +326,8 @@ lv_obj_t *ui_face_create(lv_obj_t *parent, int size)
     face_ctx_t *ctx = calloc(1, sizeof(*ctx));
     if (ctx == NULL) return NULL;
     ctx->size = size;
-    ctx->emotion = UI_FACE_NEUTRAL;
+    ctx->desired_emotion = UI_FACE_NEUTRAL;
+    ctx->display_emotion = UI_FACE_NEUTRAL;
     ctx->voice = UI_STATE_IDLE;
     ctx->online = true;
     ctx->next_blink_ms = esp_timer_get_time() / 1000 + 3500 + rand() % 2001;
@@ -429,10 +449,19 @@ void ui_face_set_online(lv_obj_t *face, bool online)
     ctx->online = online;
     lv_obj_set_style_bg_color(ctx->body,
                               online ? lv_color_hex(0xFFF1E0) : lv_color_hex(0xA7A7A7), 0);
-    ui_face_set_emotion(face, online ?
-                        (const char *const[]){ "neutral", "happy", "sad", "surprised",
-                                               "thinking", "sleepy", "confused" }[ctx->emotion]
-                        : "sleepy");
+    /* 在线状态只决定显示层，不能改写协议期望情绪。 */
+    ctx->display_emotion = online ? ctx->desired_emotion : UI_FACE_SLEEPY;
+    ctx->from = ctx->cur;
+    ctx->to = s_emotions[ctx->display_emotion];
+    lv_anim_del(ctx, emotion_exec);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, ctx);
+    lv_anim_set_values(&a, 0, FACE_ANIM_MS);
+    lv_anim_set_time(&a, FACE_ANIM_MS);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&a, emotion_exec);
+    lv_anim_start(&a);
 }
 
 void ui_face_status_create(void)

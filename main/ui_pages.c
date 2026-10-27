@@ -23,6 +23,7 @@ static int s_cur_page;
 static int s_offset;
 static bool s_pressed;
 static bool s_dragging;
+static int s_drag_base;
 static lv_point_t s_start;
 static lv_point_t s_last;
 static lv_point_t s_velocity_ref;
@@ -77,6 +78,7 @@ static void pager_event_cb(lv_event_t *e)
     lv_indev_t *indev = lv_indev_get_act();
     if (code == LV_EVENT_PRESSED) {
         ui_screensaver_activity();
+        s_drag_base = s_offset;                 /* 从转场的当前位置接管 */
         lv_anim_del(s_view, page_offset_exec);   /* 从当前位置接管转场 */
         s_pressed = true;
         s_dragging = false;
@@ -104,7 +106,7 @@ static void pager_event_cb(lv_event_t *e)
                 if (dy > EDGE_MAX_PX) dy = EDGE_MAX_PX;
                 if (dy < -EDGE_MAX_PX) dy = -EDGE_MAX_PX;
             }
-            pages_apply_offset(-s_cur_page * PAGE_H + dy);  /* 非边界 1:1 跟手 */
+            pages_apply_offset(s_drag_base + dy);           /* 非边界 1:1 跟手 */
         }
         uint32_t now = lv_tick_get();
         if (now - s_velocity_ref_tick >= 80) {
@@ -132,6 +134,9 @@ static void pager_event_cb(lv_event_t *e)
             s_cur_page = target;
             dots_refresh();
             page_scroll_to(-target * PAGE_H, edge ? EDGE_ANIM_MS : PAGE_ANIM_MS);
+        } else if (s_offset != -s_cur_page * PAGE_H) {
+            /* 转场中只是点按，未形成拖动：补回目标页，不能停在半页。 */
+            page_scroll_to(-s_cur_page * PAGE_H, PAGE_ANIM_MS);
         }
         s_pressed = false;
         s_dragging = false;
@@ -232,11 +237,11 @@ void ui_pages_create(lv_obj_t *parent)
     }
     bubble_events_recursive(s_view);
 
-    /* 页点放 layer_top：28×44 热区，视觉点仅 6px，三页可直达。 */
+    /* 页点放 layer_top：44×44 最小热区；设备卡右缘止于 272，不与热区重叠。 */
     for (int i = 0; i < UI_PAGE_COUNT; i++) {
         lv_obj_t *hit = lv_obj_create(lv_layer_top());
-        lv_obj_set_size(hit, 28, 44);
-        lv_obj_set_pos(hit, 292, 74 + i * 46);
+        lv_obj_set_size(hit, 44, 44);
+        lv_obj_set_pos(hit, 276, 74 + i * 46);
         lv_obj_set_style_bg_opa(hit, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(hit, 0, 0);
         lv_obj_set_style_pad_all(hit, 0, 0);

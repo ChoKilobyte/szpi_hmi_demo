@@ -51,6 +51,10 @@ static int s_volume = 70;
 static int s_brightness = 100;
 static bool s_music_playing = false;
 static bool s_screensaver = false;
+static bool s_online = false;
+static bool s_screen_off = false;
+static bool s_flip_muted = false;
+static bool s_alert_resume_airplay = false;
 
 /*---------------- 流程定时器（超时把意图投回总线，状态机全在路由器一处） ----------------*/
 static esp_timer_handle_t s_listen_timer;   // 聆听 5s
@@ -94,6 +98,7 @@ static void mic_rms_task(void *arg)
 {
     (void)arg;
     int16_t buf[512];   // 256 帧立体声 ≈ 16ms
+    uint8_t block = 0;
     for (;;) {
         /* 读失败（如 AirPlay 会话期间录音口被关闭）时退让，别空转烧 CPU */
         if (bsp_get_feed_data(true, buf, sizeof(buf)) != ESP_OK) {
@@ -108,7 +113,8 @@ static void mic_rms_task(void *arg)
         int rms = (int)sqrt((double)(acc / 256));
         int level = rms * 100 / 3000;   // 经验映射：说话声 → 0~100
         if (level > 100) level = 100;
-        ui_post_evt(UI_EVT_RMS, level, NULL);
+        /* 每两个 16ms 读块投一次，RMS 刷新约 32ms（≤31fps）。 */
+        if ((block++ & 1) == 0) ui_post_evt(UI_EVT_RMS, level, NULL);
     }
 }
 
@@ -212,7 +218,6 @@ typedef struct {
 } artwork_req_t;
 
 static QueueHandle_t s_artwork_q = NULL;
-static volatile int s_artwork_latest_version;
 
 /* 在解码任务里一次性取 6 个色相桶中出现最多的 3 色；只抽样约 24×24 点，
  * 不在 LVGL 线程跑取色，更不做逐帧模糊。 */
@@ -292,6 +297,7 @@ static void artwork_decode_task(void *arg)
     artwork_req_t req;
     for (;;) {
         if (xQueueReceive(s_artwork_q, &req, portMAX_DELAY) != pdTRUE) continue;
+        if (!ui_artwork_version_is_current(req.version)) continue;
         if (req.len <= 0 || req.len > 1536 * 1024) continue;
 
         uint8_t *jpg = heap_caps_malloc((size_t)req.len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -306,6 +312,10 @@ static void artwork_decode_task(void *arg)
         if (got == 0) {
             heap_caps_free(jpg);
             continue;   /* 组件侧已被新一轮封面替换/清除 */
+        }
+        if (!ui_artwork_version_is_current(req.version)) {
+            heap_caps_free(jpg);       /* 拷贝期间已换曲，无需再解码 */
+            continue;
         }
 
         esp_jpeg_image_cfg_t cfg = {
@@ -358,6 +368,11 @@ static void artwork_decode_task(void *arg)
 
         cfg.outbuf = rgb;
         cfg.outbuf_size = (uint32_t)pick.output_len;
+        if (!ui_artwork_version_is_current(req.version)) {
+            heap_caps_free(jpg);
+            heap_caps_free(rgb);       /* 解码前最后拦截过期请求 */
+            continue;
+        }
         err = esp_jpeg_decode(&cfg, &info);
         heap_caps_free(jpg);
         if (err != ESP_OK) {
@@ -376,7 +391,7 @@ static void artwork_decode_task(void *arg)
         art->img.header.h = info.height;
         art->img.data_size = info.output_len;
         art->img.data = rgb;
-        if (req.version != s_artwork_latest_version) {
+        if (!ui_artwork_version_is_current(req.version)) {
             heap_caps_free(rgb);       /* 换曲/会话结束后到达的过期封面直接丢弃 */
             free(art);
             continue;
@@ -400,7 +415,7 @@ static void airplay_on_event(airplay_evt_t evt, int value, int value2, const cha
     switch (evt) {
     case AIRPLAY_EVT_SESSION_BEGIN: intent_post(INTENT_AIRPLAY_BEGIN, 0); break;
     case AIRPLAY_EVT_SESSION_END:
-        s_artwork_latest_version++;
+        ui_artwork_version_next();
         intent_post(INTENT_AIRPLAY_END, 0);
         break;
     case AIRPLAY_EVT_PLAYING:       intent_post(INTENT_AIRPLAY_PLAYING, 1); break;
@@ -408,12 +423,10 @@ static void airplay_on_event(airplay_evt_t evt, int value, int value2, const cha
     case AIRPLAY_EVT_METADATA:      intent_post_text(INTENT_AIRPLAY_META, 0, text); break;
     case AIRPLAY_EVT_PROGRESS:      intent_post2(INTENT_AIRPLAY_PROGRESS, value, value2); break;
     case AIRPLAY_EVT_ARTWORK:
-        s_artwork_latest_version = value2;
+        ui_artwork_version_set(value2);
         if (s_artwork_q) {
             artwork_req_t req = { .len = value, .version = value2 };
-            if (xQueueSend(s_artwork_q, &req, 0) != pdTRUE) {
-                ESP_LOGW(TAG, "封面请求队列满，丢弃（len=%d）", value);
-            }
+            xQueueOverwrite(s_artwork_q, &req);   /* 深度 1：始终保留最新封面 */
         }
         break;
     default: break;
@@ -525,7 +538,7 @@ static void airplay_init(void)
 
     /* 封面解码任务：JPEG → RGB565（PSRAM），不在路由器/LVGL 任务里做重活。
      * 归音频核、最低优先级（2）：一次解码几十~几百 ms，绝不能挡 UI。 */
-    s_artwork_q = xQueueCreate(4, sizeof(artwork_req_t));
+    s_artwork_q = xQueueCreate(1, sizeof(artwork_req_t));
     xTaskCreatePinnedToCore(artwork_decode_task, "ap_art", 3584, NULL, 2, NULL,
                             HMI_AUDIO_CORE);
     ESP_LOGI("tasks", "airplay_svc/ap_vol/ap_art: core=%d prio=4/3/2", HMI_AUDIO_CORE);
@@ -544,8 +557,16 @@ static void airplay_init(void)
 
 /*---------------- 意图路由器（mainTask 内）：(当前状态, 意图) → 动作 ----------------*/
 
-static void enter_listening(void)
+static bool enter_listening(void)
 {
+    if (audio_out_airplay_active()) {
+        ui_post_evt(UI_EVT_TOAST, 0, "音乐播放中暂不支持语音");
+        return false;
+    }
+    if (s_state == UI_STATE_SPEAKING) {
+        tone_stop();                              // barge-in：停播报
+        esp_timer_stop(s_speak_timer);
+    }
     s_state = UI_STATE_LISTENING;
     ui_post_evt(UI_EVT_STATE, s_state, NULL);
     ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);           // 唤醒退出屏保
@@ -553,12 +574,19 @@ static void enter_listening(void)
     tone_play(TONE_DING);                            // “叮”
     mic_rms_start();                                 // 真实麦克风 RMS → 音量条
     arm(s_listen_timer, 5000);                       // 5s 静默窗口
+    return true;
 }
 
 static void alert_dismiss(void)
 {
     tone_stop();
-    if (!audio_out_airplay_active()) pa_en(0);
+    if (s_alert_resume_airplay && airplay_esp32_session_active()) {
+        audio_out_airplay_begin();                 // 会话仍在：恢复 44.1kHz 输出
+        airplay_esp32_set_output_active(true);
+    } else if (!audio_out_airplay_active()) {
+        pa_en(0);
+    }
+    s_alert_resume_airplay = false;
     ui_post_evt(UI_EVT_ALERT_HIDE, 0, NULL);
     s_state = UI_STATE_IDLE;
     ui_post_evt(UI_EVT_STATE, s_state, NULL);
@@ -566,25 +594,39 @@ static void alert_dismiss(void)
 
 static void intent_router(const intent_t *it)
 {
-    /* 告警态下只有解除入口有效（§2.3：告警打断一切） */
+    /* 告警只拦截用户控制入口；网络/AirPlay/时钟/方向等后台状态仍须同步。 */
     if (s_state == UI_STATE_ALERT) {
         if (it->type == INTENT_ALERT_DISMISS || it->type == INTENT_PTT || it->type == INTENT_WAKE) {
             ESP_LOGI(TAG, "alert dismissed");
             alert_dismiss();
+            return;
         }
-        return;
+        switch (it->type) {
+        case INTENT_MUSIC_NEXT:
+        case INTENT_MUSIC_PREV:
+        case INTENT_MUSIC_TOGGLE:
+        case INTENT_DEVICE_TOGGLE:
+        case INTENT_VOL_SET:
+        case INTENT_VOL_UP:
+        case INTENT_VOL_DN:
+        case INTENT_BRIGHTNESS_SET:
+        case INTENT_NAV_PAGE:
+        case INTENT_SHAKE:
+        case INTENT_FLIP_DOWN:
+        case INTENT_FLIP_UP:
+        case INTENT_ALERT_DEMO:
+        case INTENT_SCREENSAVER_ENTER:
+            return;
+        default:
+            break;                                 // 状态同步意图继续进入路由器
+        }
     }
 
     switch (it->type) {
     case INTENT_WAKE:
     case INTENT_PTT:
         if (s_state == UI_STATE_IDLE || s_state == UI_STATE_SPEAKING) {
-            if (s_state == UI_STATE_SPEAKING) {
-                tone_stop();                          // barge-in：停播报
-                esp_timer_stop(s_speak_timer);
-            }
-            ESP_LOGI(TAG, "-> LISTENING");
-            enter_listening();
+            if (enter_listening()) ESP_LOGI(TAG, "-> LISTENING");
         } else if (s_state == UI_STATE_LISTENING) {
             intent_post(INTENT_T_LISTEN_END, 0);      // 再按一下 = 说完
         }
@@ -619,24 +661,35 @@ static void intent_router(const intent_t *it)
         break;
 
     case INTENT_FLIP_DOWN:
+        s_screen_off = true;
+        s_flip_muted = true;
+        s_screensaver = false;
         tone_set_muted(true);
         tone_stop();
         pa_en(0);
         bsp_display_backlight_off();
+        ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);       // LVGL 任务内隐藏屏保并重置计时
         ui_post_evt(UI_EVT_TOAST, 0, "已静音");
         ESP_LOGI(TAG, "flip down: mute+screen off");
         break;
 
     case INTENT_FLIP_UP:
+        if (!s_screen_off && !s_flip_muted) break;
+        s_screen_off = false;
+        s_flip_muted = false;
+        s_screensaver = false;
+        bsp_display_brightness_set(s_brightness);
+        ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);
+        tone_set_muted(false);
+        if (audio_out_airplay_active()) pa_en(1);
+        ui_post_evt(UI_EVT_TOAST, 0, "取消静音");
+        break;
+
     case INTENT_PICKUP:
+        if (s_screen_off) break;                     // 朝下熄屏时敲击/搬动不亮屏
         s_screensaver = false;
         bsp_display_brightness_set(s_brightness);     // 背光恢复/拿起退出屏保
         ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);
-        if (it->type == INTENT_FLIP_UP) {
-            tone_set_muted(false);
-            if (audio_out_airplay_active()) pa_en(1);
-            ui_post_evt(UI_EVT_TOAST, 0, "取消静音");
-        }
         break;
 
     case INTENT_SHAKE:
@@ -684,7 +737,10 @@ static void intent_router(const intent_t *it)
         break;
 
     case INTENT_ALERT_DEMO:
+        s_screen_off = false;                        // 安全告警可打断翻转静音/熄屏
         s_screensaver = false;
+        if (s_flip_muted) tone_set_muted(false);
+        s_flip_muted = false;
         bsp_display_brightness_set(s_brightness);
         ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);
         mic_rms_stop();
@@ -692,6 +748,11 @@ static void intent_router(const intent_t *it)
         esp_timer_stop(s_think_timer);
         esp_timer_stop(s_speak_timer);
         tone_stop();
+        s_alert_resume_airplay = audio_out_airplay_active();
+        if (s_alert_resume_airplay) {
+            airplay_esp32_set_output_active(false);  // 先停 AirPlay PCM 写入，不能让音乐继续
+            audio_out_airplay_end();                // 释放 I2S 并切回警笛所需的 16kHz
+        }
         s_state = UI_STATE_ALERT;
         ui_post_evt(UI_EVT_STATE, s_state, NULL);
         ui_post_evt(UI_EVT_ALERT_SHOW, 0, NULL);
@@ -724,7 +785,7 @@ static void intent_router(const intent_t *it)
         s_brightness = it->payload;
         if (s_brightness < 10) s_brightness = 10;
         if (s_brightness > 100) s_brightness = 100;
-        if (!s_screensaver) bsp_display_brightness_set(s_brightness); // 真实调 LEDC 背光
+        if (!s_screensaver && !s_screen_off) bsp_display_brightness_set(s_brightness);
         break;
 
     case INTENT_IDENTITY_SET:
@@ -738,6 +799,10 @@ static void intent_router(const intent_t *it)
 
     case INTENT_DEVICE_TOGGLE:
         if (it->payload < 0 || it->payload >= 4) break;
+        if (!s_online) {
+            ui_post_evt(UI_EVT_TOAST, 0, "离线不可用");
+            break;
+        }
         ui_post_evt(UI_EVT_DEVICE_SPIN, it->payload, NULL);
         arm(s_dev_timer[it->payload], 500);           // 0.5s 模拟回执
         break;
@@ -747,17 +812,19 @@ static void intent_router(const intent_t *it)
         break;
 
     case INTENT_SCREENSAVER_ENTER:
+        if (s_screen_off) break;
         s_screensaver = true;
-        bsp_display_brightness_set(25);               // 屏保可读但显著降亮
+        bsp_display_brightness_set(s_brightness < 25 ? s_brightness : 25);
         break;
 
     case INTENT_SCREENSAVER_EXIT:
         s_screensaver = false;
-        bsp_display_brightness_set(s_brightness);
+        if (!s_screen_off) bsp_display_brightness_set(s_brightness);
         break;
 
     /*---------------- 网络：Wi-Fi 状态与 SNTP 对时 ----------------*/
     case INTENT_NET_UP: {
+        s_online = true;
         wifi_net_status_t st;
         wifi_net_get_status(&st);
         char info[64];
@@ -770,6 +837,8 @@ static void intent_router(const intent_t *it)
     }
 
     case INTENT_NET_DOWN:
+        s_online = false;
+        for (int i = 0; i < 4; i++) esp_timer_stop(s_dev_timer[i]);
         ui_post_evt(UI_EVT_NET_STATE, 0, "");         // 离线态：点变灰、设置页显示"重连中"
         ui_post_evt(UI_EVT_TOAST, 0, "重连中");
         ESP_LOGW(TAG, "net down (reason %d)", it->payload);
@@ -782,6 +851,13 @@ static void intent_router(const intent_t *it)
 
     /*---------------- AirPlay 会话（airplay_esp32 组件经 airplay_on_event 投递） ----------------*/
     case INTENT_AIRPLAY_BEGIN:
+        if (s_state == UI_STATE_ALERT && audio_out_airplay_active()) {
+            /* 告警期间新接入的会话同样必须让路，并重新补上警笛命令。 */
+            s_alert_resume_airplay = true;
+            airplay_esp32_set_output_active(false);
+            audio_out_airplay_end();
+            tone_play(TONE_SIREN);
+        }
         s_music_playing = true;
         ui_post_evt(UI_EVT_AIRPLAY, 1, NULL);
         ui_post_evt(UI_EVT_MUSIC_PLAYING, 1, NULL);

@@ -26,12 +26,28 @@ static int64_t s_max_gap_us;
 static int s_last_mic;
 static int s_last_output;
 static bool s_ui_online;
+static volatile int s_artwork_latest_version;
 
 void intent_bus_init(void)
 {
     if (s_intent_q == NULL) s_intent_q = xQueueCreate(16, sizeof(intent_t));
     if (s_ui_q == NULL) s_ui_q = xQueueCreate(20, sizeof(ui_evt_t));
     if (s_emotion_q == NULL) s_emotion_q = xQueueCreate(1, sizeof(ui_evt_t));
+}
+
+void ui_artwork_version_set(int version)
+{
+    s_artwork_latest_version = version;
+}
+
+void ui_artwork_version_next(void)
+{
+    s_artwork_latest_version++;
+}
+
+bool ui_artwork_version_is_current(int version)
+{
+    return version == s_artwork_latest_version;
 }
 
 bool intent_post(intent_type_t type, int payload)
@@ -161,7 +177,7 @@ static void ui_evt_dispatch(const ui_evt_t *e)
         ui_page_device_show_spin(e->arg1);
         break;
     case UI_EVT_DEVICE_ACK:
-        ui_page_device_ack(e->arg1);
+        if (s_ui_online) ui_page_device_ack(e->arg1);
         break;
     case UI_EVT_RIPPLE:
         ui_effects_wake_ripple();
@@ -186,7 +202,12 @@ static void ui_evt_dispatch(const ui_evt_t *e)
         ui_page_music_set_progress(e->arg1, e->arg2);
         break;
     case UI_EVT_MUSIC_ARTWORK:
-        ui_page_music_set_artwork((void *)(intptr_t)e->arg1);
+        if (ui_artwork_version_is_current(e->arg2)) {
+            ui_page_music_set_artwork((void *)(intptr_t)e->arg1);
+        } else {
+            /* 入队后又换曲：在 LVGL 线程释放整块过期封面。 */
+            ui_page_music_release_artwork((void *)(intptr_t)e->arg1);
+        }
         break;
     case UI_EVT_EMOTION:
         ui_face_status_set_emotion(e->text);

@@ -26,6 +26,7 @@ void ui_page_music_set_airplay(bool active);
 void ui_page_music_set_meta(const char *text);
 void ui_page_music_set_progress(int pos_sec, int dur_sec);
 void ui_page_music_set_artwork(void *artwork);
+void ui_page_music_release_artwork(void *artwork);
 void ui_page_music_set_state(ui_state_t state);
 void ui_page_music_set_rms(int rms);
 void ui_page_music_set_output_rms(int rms);

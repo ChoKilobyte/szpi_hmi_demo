@@ -446,6 +446,12 @@ bool airplay_esp32_session_active(void)
     return s_session_active;
 }
 
+void airplay_esp32_set_output_active(bool active)
+{
+    if (!s_session_active && active) return;
+    audio_output_set_active(active);
+}
+
 /*---------------- 会话期远程控制（DACP） ----------------*/
 
 static void remote_dacp_warn(const char *what)

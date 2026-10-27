@@ -65,6 +65,9 @@ bool airplay_esp32_is_running(void);
  * 远程控制只在会话期有效；无会话时调用方应走本地演示路径。 */
 bool airplay_esp32_session_active(void);
 
+/* 临时让出/恢复 PCM 输出，不结束 RTSP 会话（本机安全告警独占 I2S 时使用）。 */
+void airplay_esp32_set_output_active(bool active);
+
 /* 会话期远程控制（DACP）：next/prev/play-pause。
  * - next/prev：返回 true = 会话进行中（已按远程路径处理）；false = 无会话，调用方走本地演示。
  * - play_pause：返回 true = DACP 可用且已发 playpause；false = 无会话，或 DACP 不可用
