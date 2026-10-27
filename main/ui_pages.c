@@ -1,6 +1,7 @@
 #include "ui_pages.h"
 
 #include "ui_page_device.h"
+#include "ui_face.h"
 #include "ui_page_home.h"
 #include "ui_page_music.h"
 #include "ui_screensaver.h"
@@ -37,6 +38,7 @@ static void dots_refresh(void)
         lv_obj_set_style_bg_color(s_dots[i], i == s_cur_page ? UI_COLOR_TEXT : UI_COLOR_TRACK, 0);
         lv_obj_center(s_dots[i]);
     }
+    ui_face_status_set_visible(s_cur_page != UI_PAGE_DEVICE);
 }
 
 /* LVGL 创建的原生滚动动画统一为 220ms ease_out，页点直达也走同一入口。 */

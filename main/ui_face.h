@@ -35,6 +35,7 @@ void ui_face_status_set_state(ui_state_t state);
 void ui_face_status_set_levels(int mic_rms, int output_rms);
 void ui_face_status_set_online(bool online);
 void ui_face_status_set_emotion(const char *emotion);
+void ui_face_status_set_visible(bool visible);
 
 #ifdef __cplusplus
 }

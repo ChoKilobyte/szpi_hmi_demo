@@ -124,7 +124,7 @@ static void face_render(face_ctx_t *ctx)
     int mw = pct(ctx->size, mouth_w) * 3 / 4;
     int mh = pct(ctx->size, mouth_h);
     if (mw < 4) mw = 4;
-    if (mh < 2) mh = 2;
+    if (mh < (mouth_kind == MOUTH_OPEN ? 3 : 2)) mh = mouth_kind == MOUTH_OPEN ? 3 : 2;
     if (mouth_kind != MOUTH_OPEN && mh > 5) mh = 5;
     int mx = FACE_RING_MARGIN + ctx->size * 82 / 100 - mw / 2;
     int my = FACE_RING_MARGIN + pct(ctx->size, ctx->cur.mouth_y);
@@ -555,3 +555,10 @@ void ui_face_status_set_levels(int mic_rms, int output_rms)
 }
 void ui_face_status_set_online(bool online) { ui_face_set_online(s_status_face, online); }
 void ui_face_status_set_emotion(const char *emotion) { ui_face_set_emotion(s_status_face, emotion); }
+
+void ui_face_status_set_visible(bool visible)
+{
+    if (s_status_face == NULL) return;
+    if (visible) lv_obj_clear_flag(s_status_face, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(s_status_face, LV_OBJ_FLAG_HIDDEN);
+}

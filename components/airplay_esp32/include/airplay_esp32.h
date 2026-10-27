@@ -41,9 +41,9 @@ typedef struct {
      * 不再自建 I2S 通道（同一端口只能有一个 TX channel）。 */
     void *i2s_tx_handle;
 
-    /* 会话开始：把 ES8311+I2S 切到 44.1kHz/16bit、关掉 ES7210 录音口、开功放 */
+    /* 会话开始：在 main 仲裁锁内切 44.1kHz、停提示音并激活 playback；失败则保持静默 */
     esp_err_t (*audio_begin)(void);
-    /* 会话结束：切回 16kHz、恢复本机音量、重开录音口、关功放 */
+    /* 会话结束：在同一仲裁锁内停写清场、切回 16kHz；告警时保持 PA 开启 */
     esp_err_t (*audio_end)(void);
 
     /* 事件回调（在组件内部任务上下文中调用，不要在里面长阻塞） */
@@ -67,6 +67,8 @@ bool airplay_esp32_session_active(void);
 
 /* 临时让出/恢复 PCM 输出，不结束 RTSP 会话（本机安全告警独占 I2S 时使用）。 */
 esp_err_t airplay_esp32_set_output_active(bool active);
+/* 真正会话边界：false 时完整清接收缓冲/锚点；供 audio_out 仲裁事务调用。 */
+esp_err_t airplay_esp32_set_session_output_active(bool active);
 
 /* 会话期远程控制（DACP）：next/prev/play-pause。
  * - next/prev：返回 true = 会话进行中（已按远程路径处理）；false = 无会话，调用方走本地演示。

@@ -54,7 +54,6 @@ static bool s_screensaver = false;
 static bool s_online = false;
 static bool s_screen_off = false;
 static bool s_flip_muted = false;
-static bool s_alert_resume_airplay = false;
 
 /*---------------- 流程定时器（超时把意图投回总线，状态机全在路由器一处） ----------------*/
 static esp_timer_handle_t s_listen_timer;   // 聆听 5s
@@ -577,27 +576,21 @@ static bool enter_listening(void)
     return true;
 }
 
-static bool alert_pause_airplay(void)
+static void alert_pause_airplay(void)
 {
-    /* 先完成 playback_lock 停写，再进入 audio_out 的 s_lock 切 codec。 */
-    esp_err_t err = airplay_esp32_set_output_active(false);
-    if (err == ESP_OK) err = audio_out_airplay_end();
+    /* audio_out 在同一把仲裁锁内完成停写、codec 切换与 PA 状态迁移。 */
+    esp_err_t err = audio_out_airplay_pause();
     if (err != ESP_OK) {
-        /* 停写未确认时绝不能切采样率；关功放进入安全静音，保留恢复标志。 */
-        ESP_LOGE(TAG, "AirPlay 告警暂停失败，保持 codec 并关闭功放：%s", esp_err_to_name(err));
-        pa_en(0);
-        return false;
+        ESP_LOGE(TAG, "AirPlay 告警暂停待重试：%s", esp_err_to_name(err));
     }
-    return true;
 }
 
 static void alert_dismiss(void)
 {
     tone_stop();
     audio_out_set_alert_override(false);            // 恢复告警前的本机硬件音量
-    if (s_alert_resume_airplay && airplay_esp32_session_active()) {
+    if (airplay_esp32_session_active()) {
         esp_err_t err = audio_out_airplay_begin();  // 会话仍在：恢复 44.1kHz 输出
-        if (err == ESP_OK) err = airplay_esp32_set_output_active(true);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "AirPlay 告警恢复失败：%s", esp_err_to_name(err));
             pa_en(0);
@@ -605,7 +598,6 @@ static void alert_dismiss(void)
     } else if (!audio_out_airplay_active()) {
         pa_en(0);
     }
-    s_alert_resume_airplay = false;
     ui_post_evt(UI_EVT_ALERT_HIDE, 0, NULL);
     s_state = UI_STATE_IDLE;
     ui_post_evt(UI_EVT_STATE, s_state, NULL);
@@ -768,15 +760,13 @@ static void intent_router(const intent_t *it)
         esp_timer_stop(s_speak_timer);
         tone_stop();
         audio_out_set_alert_override(true);          // 警笛必须最大音量，逻辑音量留待解除后恢复
-        s_alert_resume_airplay = audio_out_airplay_active();
-        bool siren_ready = true;
-        if (s_alert_resume_airplay) {
-            siren_ready = alert_pause_airplay();    // 保留锚点，恢复时自动追上实时位置
+        if (audio_out_airplay_active()) {
+            alert_pause_airplay();                  // 保留锚点，恢复时自动追上实时位置
         }
         s_state = UI_STATE_ALERT;
         ui_post_evt(UI_EVT_STATE, s_state, NULL);
         ui_post_evt(UI_EVT_ALERT_SHOW, 0, NULL);
-        if (siren_ready) tone_play(TONE_SIREN);       // 循环警报，直到解除
+        tone_play(TONE_SIREN);                      // 停写重试期间也不能撤销警笛命令
         ESP_LOGI(TAG, "-> ALERT");
         break;
 
@@ -806,11 +796,6 @@ static void intent_router(const intent_t *it)
         if (s_brightness < 10) s_brightness = 10;
         if (s_brightness > 100) s_brightness = 100;
         if (!s_screensaver && !s_screen_off) bsp_display_brightness_set(s_brightness);
-        break;
-
-    case INTENT_IDENTITY_SET:
-        ui_post_evt(UI_EVT_IDENTITY, it->payload, NULL);
-        ui_post_evt(UI_EVT_TOAST, 0, "已切换");
         break;
 
     case INTENT_NAV_PAGE:
@@ -871,10 +856,11 @@ static void intent_router(const intent_t *it)
 
     /*---------------- AirPlay 会话（airplay_esp32 组件经 airplay_on_event 投递） ----------------*/
     case INTENT_AIRPLAY_BEGIN:
-        if (s_state == UI_STATE_ALERT && audio_out_airplay_active()) {
-            /* 告警期间新接入的会话同样必须让路，并重新补上警笛命令。 */
-            s_alert_resume_airplay = true;
-            if (alert_pause_airplay()) tone_play(TONE_SIREN);
+        if (s_state == UI_STATE_ALERT) {
+            /* 告警期间新接入的会话只保留网络状态；解除后再恢复 44.1kHz。 */
+            if (audio_out_airplay_active()) alert_pause_airplay();
+            pa_en(1);
+            tone_play(TONE_SIREN);
         }
         s_music_playing = true;
         ui_post_evt(UI_EVT_AIRPLAY, 1, NULL);
@@ -889,6 +875,10 @@ static void intent_router(const intent_t *it)
         ui_post_evt(UI_EVT_MUSIC_PLAYING, 0, NULL);
         ui_post_evt(UI_EVT_TOAST, 0, "已断开");
         audio_out_set_hw_volume(s_volume);            // 硬件音量回到本机单一数据源
+        if (s_state == UI_STATE_ALERT) {
+            pa_en(1);                                // 会话结束不得覆盖告警 PA 状态
+            tone_play(TONE_SIREN);                   // 补命令可打断并重启仍在循环的警笛
+        }
         ESP_LOGI(TAG, "airplay session end");
         break;
 

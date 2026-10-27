@@ -162,8 +162,6 @@ static void ui_evt_dispatch(const ui_evt_t *e)
     case UI_EVT_VOLUME:
         ui_page_music_set_volume(e->arg1);
         break;
-    case UI_EVT_IDENTITY:
-        break;                         /* 旧身份设置页不再挂主导航 */
     case UI_EVT_MUSIC_NEXT:
         ui_page_music_next_track();
         break;

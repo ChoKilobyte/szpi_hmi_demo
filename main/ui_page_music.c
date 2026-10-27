@@ -16,6 +16,7 @@ static lv_obj_t *s_cover_new;
 static lv_obj_t *s_segments[SPECTRUM_COUNT];
 static lv_obj_t *s_bars[SPECTRUM_COUNT];
 static lv_obj_t *s_play_icon;
+static lv_obj_t *s_volume_label;
 static lv_obj_t *s_voice_panel;
 static lv_obj_t *s_voice_bars[SPECTRUM_COUNT];
 static ui_artwork_t *s_art;
@@ -440,6 +441,15 @@ void ui_page_music_create(lv_obj_t *parent)
         lv_obj_clear_flag(s_bars[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     }
 
+    /* 状态栏移除后的唯一音量落点：远端/本机 UI_EVT_VOLUME 都实时更新这里。 */
+    s_volume_label = lv_label_create(parent);
+    lv_obj_set_size(s_volume_label, 66, 20);
+    lv_obj_set_pos(s_volume_label, 242, 18);
+    lv_obj_set_style_text_font(s_volume_label, UI_FONT_NUM_XS, 0);
+    lv_obj_set_style_text_color(s_volume_label, UI_COLOR_TEXT, 0);
+    lv_obj_set_style_text_align(s_volume_label, LV_TEXT_ALIGN_RIGHT, 0);
+    ui_page_music_set_volume(s_volume);
+
     make_control(parent, 52, LV_SYMBOL_PREV, INTENT_MUSIC_PREV);
     lv_obj_t *play = make_control(parent, 124, LV_SYMBOL_PLAY, INTENT_MUSIC_TOGGLE);
     s_play_icon = lv_obj_get_child(play, 0);
@@ -487,7 +497,13 @@ void ui_page_music_prev_track(void)
     background_to_palette(s_demo_palettes[s_track_idx]);
 }
 
-void ui_page_music_set_volume(int vol) { s_volume = vol; (void)s_volume; }
+void ui_page_music_set_volume(int vol)
+{
+    s_volume = clamp100(vol);
+    if (s_volume_label) {
+        lv_label_set_text_fmt(s_volume_label, LV_SYMBOL_VOLUME_MAX " %d%%", s_volume);
+    }
+}
 void ui_page_music_set_airplay(bool active)
 {
     s_airplay = active;

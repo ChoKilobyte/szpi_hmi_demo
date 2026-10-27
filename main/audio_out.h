@@ -30,6 +30,7 @@ bool audio_out_airplay_active(void);
 /* 会话边界（由 AirPlay 组件的会话任务调用）：切采样率 + 关/开录音口 + 功放 */
 esp_err_t audio_out_airplay_begin(void);
 esp_err_t audio_out_airplay_end(void);
+esp_err_t audio_out_airplay_pause(void);
 
 /* 本机硬件音量（ES8311 寄存器）单一数据源：0..100 */
 void audio_out_set_hw_volume(int vol);

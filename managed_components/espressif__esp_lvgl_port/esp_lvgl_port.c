@@ -1,4 +1,10 @@
 /*
+ * LOCAL PATCH 勿覆盖：本文件包含 szpi_hmi_demo 的本地修复。
+ * clean clone / 组件管理器重装后，必须重新套用 patches/esp_lvgl_port_1.4.0.patch。
+ * 修复内容：100Hz tick 下 1~9ms 延时至少保留 1 tick，避免 LVGL 任务忙等。
+ */
+
+/*
  * SPDX-FileCopyrightText: 2022-2023 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0

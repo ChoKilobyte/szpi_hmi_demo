@@ -16,6 +16,7 @@
 // timing check "on time" but actually exit the speaker several ms later.
 #define PIPELINE_LATENCY_US 5000 // ~5ms scheduling + write delay
 #define MIN_STARTUP_FRAMES  4
+#define LATE_RUN_WATCHDOG_US 2000000 // 长暂停/背压后旧锚点可能永久过期
 
 // Position servo: corrects small standing playout offsets by trimming or
 // duplicating single samples.  Residual position errors arise from
@@ -285,6 +286,7 @@ void audio_timing_reset(audio_timing_t *timing) {
   timing->flush_until_ts = 0;
   timing->late_drop_count = 0;
   timing->late_drop_active = false;
+  timing->late_drop_started_us = 0;
   timing->servo_trims = 0;
   audio_timing_reset_continuity(timing);
 }
@@ -358,6 +360,9 @@ void audio_timing_set_anchor(audio_timing_t *timing,
   timing->anchor_local_time_ns = now_ns;
   timing->ptp_locked = ptp_clock_is_locked();
   timing->anchor_valid = true;
+  timing->late_drop_active = false;
+  timing->late_drop_count = 0;
+  timing->late_drop_started_us = 0;
   // Reset frame counters so pre-buffered audio after a pause/resume or
   // track skip does not accumulate into the new anchor's counts.
   timing->consecutive_early_frames = 0;
@@ -771,8 +776,26 @@ size_t audio_timing_read(audio_timing_t *timing, audio_buffer_t *buffer,
           // expensive and can itself cause further lateness.  A single summary
           // is emitted when playout resumes.
           dropped_late = true;
+          int64_t late_now_us = esp_timer_get_time();
+          if (!timing->late_drop_active) {
+            timing->late_drop_started_us = late_now_us;
+          }
           timing->late_drop_count++;
           timing->late_drop_active = true;
+          if (late_now_us - timing->late_drop_started_us > LATE_RUN_WATCHDOG_US) {
+            /* 本地长暂停不会通知手机重发锚点。若新帧持续 late，旧锚点已不可信：
+             * 失效锚点并从下一帧 quick_start，避免“追实时”退化为永久静音。 */
+            ESP_LOGW(TAG, "Late-run watchdog: re-anchor after %u drops",
+                     (unsigned)timing->late_drop_count);
+            timing->anchor_valid = false;
+            timing->playout_started = false;
+            timing->ready_time_us = 0;
+            timing->quick_start = true;
+            timing->late_drop_active = false;
+            timing->late_drop_count = 0;
+            timing->late_drop_started_us = 0;
+            audio_timing_reset_continuity(timing);
+          }
           // A dropped frame is consumed from the RTP sequence just like a
           // played one: advance the continuity marker past it (forward
           // only).  Without this, expected_rtp froze at the last PLAYED
@@ -973,6 +996,7 @@ size_t audio_timing_read(audio_timing_t *timing, audio_buffer_t *buffer,
                timing->late_drop_count);
       timing->late_drop_count = 0;
       timing->late_drop_active = false;
+      timing->late_drop_started_us = 0;
     }
 
     return out_samples;

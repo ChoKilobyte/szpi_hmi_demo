@@ -5,6 +5,7 @@
 #include "freertos/semphr.h"
 
 #include "esp32_s3_szp.h"
+#include "airplay_esp32.h"
 
 static const char *TAG = "audio_out";
 
@@ -33,18 +34,42 @@ void audio_out_set_hw_volume(int vol)
 {
     if (vol < 0) vol = 0;
     if (vol > 100) vol = 100;
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
     s_hw_volume = vol;
     if (!s_airplay_active && !s_alert_override) {
         bsp_codec_volume_set(s_hw_volume, NULL);   /* 会话中由 AirPlay 软件增益负责，不重复衰减 */
     }
+    xSemaphoreGive(s_lock);
 }
 
 void audio_out_set_alert_override(bool enabled)
 {
-    if (s_alert_override == enabled) return;
-    s_alert_override = enabled;
-    /* s_hw_volume 始终保存告警前的本机音量；期间到来的音量变更只延迟硬件写入。 */
-    bsp_codec_volume_set(enabled ? 100 : s_hw_volume, NULL);
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_alert_override != enabled) {
+        s_alert_override = enabled;
+        /* s_hw_volume 始终保存告警前的本机音量；期间到来的音量变更只延迟硬件写入。 */
+        bsp_codec_volume_set(enabled ? 100 : s_hw_volume, NULL);
+    }
+    xSemaphoreGive(s_lock);
+}
+
+/* 在 audio_out 锁内恢复本机输出参数。调用前必须已确认 AirPlay 停写。 */
+static esp_err_t audio_out_restore_local_locked(void)
+{
+    esp_err_t err = bsp_codec_set_out_fs(LOCAL_RATE_HZ, CODEC_DEFAULT_BIT_WIDTH,
+                                         I2S_SLOT_MODE_STEREO);
+    esp_err_t ret = err;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "切回 16kHz 失败：%s", esp_err_to_name(err));
+    }
+    err = bsp_codec_mic_enable(true, LOCAL_RATE_HZ);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "重开录音口失败：%s", esp_err_to_name(err));
+    }
+    bsp_codec_volume_set(s_alert_override ? 100 : s_hw_volume, NULL);
+    return ret;
 }
 
 esp_err_t audio_out_airplay_begin(void)
@@ -53,54 +78,95 @@ esp_err_t audio_out_airplay_begin(void)
         return ESP_ERR_INVALID_STATE;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    /* 先立旗：提示音立刻让路（正在写的那一块写完就停） */
-    s_airplay_active = true;
 
-    esp_err_t ret = ESP_OK;
+    /* 告警始终拥有本机输出。新会话只记录网络生命周期，不得在告警期间激活 44.1k 播放。 */
+    if (s_alert_override) {
+        esp_err_t ret = airplay_esp32_set_session_output_active(false);
+        s_airplay_active = false;
+        if (ret == ESP_OK) ret = audio_out_restore_local_locked();
+        pa_en(1);
+        xSemaphoreGive(s_lock);
+        return ret;
+    }
 
-    /* 全双工对共享 BCK/WS：切 TX 时钟前必须先关录音口，否则 ESP7210 会被带跑，
-     * 且 esp_codec_dev 会以「两侧采样率冲突」拒绝切换。 */
-    esp_err_t err = bsp_codec_mic_enable(false, LOCAL_RATE_HZ);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "关闭录音口失败：%s", esp_err_to_name(err));
+    /* 全双工共享 BCK/WS：先关录音口，再切 TX 时钟。任一步失败都保持静默。 */
+    esp_err_t ret = bsp_codec_mic_enable(false, LOCAL_RATE_HZ);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "关闭录音口失败，取消 AirPlay 激活：%s", esp_err_to_name(ret));
+        pa_en(0);
+        xSemaphoreGive(s_lock);
+        return ret;
     }
 
     ret = bsp_codec_set_out_fs(AIRPLAY_RATE_HZ, CODEC_DEFAULT_BIT_WIDTH, I2S_SLOT_MODE_STEREO);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "切换到 44.1kHz 失败：%s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "切换到 44.1kHz 失败，取消 AirPlay 激活：%s", esp_err_to_name(ret));
+        s_airplay_active = false;
+        pa_en(0);
+        audio_out_restore_local_locked();
+        xSemaphoreGive(s_lock);
+        return ret;
     }
-    bsp_codec_volume_set(s_alert_override ? 100 : s_hw_volume, NULL);
+
+    /* codec 正确后才占有输出；playback 状态迁移与采样率切换在同一把仲裁锁内完成。 */
+    s_airplay_active = true;
+    bsp_codec_volume_set(s_hw_volume, NULL);
+    ret = airplay_esp32_set_session_output_active(true);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "AirPlay 播放激活失败：%s", esp_err_to_name(ret));
+        s_airplay_active = false;
+        pa_en(0);
+        audio_out_restore_local_locked();
+        xSemaphoreGive(s_lock);
+        return ret;
+    }
     pa_en(1);
 
     xSemaphoreGive(s_lock);
     ESP_LOGI(TAG, "输出交给 AirPlay：%d Hz / 16bit / 立体声，麦克风已关闭", AIRPLAY_RATE_HZ);
-    return ret;
+    return ESP_OK;
 }
 
-esp_err_t audio_out_airplay_end(void)
+static esp_err_t audio_out_airplay_stop(bool full_flush)
 {
     if (s_lock == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
 
-    esp_err_t ret = bsp_codec_set_out_fs(LOCAL_RATE_HZ, CODEC_DEFAULT_BIT_WIDTH, I2S_SLOT_MODE_STEREO);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "切回 16kHz 失败：%s", esp_err_to_name(ret));
-    }
-
-    esp_err_t err = bsp_codec_mic_enable(true, LOCAL_RATE_HZ);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "重开录音口失败：%s", esp_err_to_name(err));
-    }
-
-    bsp_codec_volume_set(s_alert_override ? 100 : s_hw_volume, NULL);
-    pa_en(0);
+    /* 锁顺序固定为 audio_out -> playback；告警暂停/恢复也走同一仲裁入口。 */
+    bool was_airplay_active = s_airplay_active;
+    esp_err_t ret = full_flush ? airplay_esp32_set_session_output_active(false)
+                               : airplay_esp32_set_output_active(false);
+    /* 即使停写暂未确认，也先释放本机仲裁状态；session 任务会重试完整清场。 */
     s_airplay_active = false;
+    if (ret == ESP_OK) {
+        ret = audio_out_restore_local_locked();
+    } else {
+        ESP_LOGE(TAG, "停写未确认，暂保持 codec 并等待重试：%s", esp_err_to_name(ret));
+    }
+    bsp_codec_volume_set(s_alert_override ? 100 : s_hw_volume, NULL);
+    if (s_alert_override) {
+        pa_en(1);                          /* 红屏告警绝不能被会话结束静音 */
+    } else if (was_airplay_active) {
+        pa_en(0);                          /* 仅首次收回时关 PA，重试不得切断本机提示音 */
+    }
 
     xSemaphoreGive(s_lock);
-    ESP_LOGI(TAG, "输出收回本机：%d Hz，麦克风已恢复", LOCAL_RATE_HZ);
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "输出收回本机：%d Hz，麦克风已恢复", LOCAL_RATE_HZ);
+    }
     return ret;
+}
+
+esp_err_t audio_out_airplay_end(void)
+{
+    return audio_out_airplay_stop(true);    /* 会话结束：清接收缓冲和时序锚点 */
+}
+
+esp_err_t audio_out_airplay_pause(void)
+{
+    return audio_out_airplay_stop(false);   /* 告警暂停：保留锚点，恢复后 late-drop 追实时 */
 }
 
 esp_err_t audio_out_write_tone(const void *buf, size_t len, size_t *written, uint32_t timeout_ms)

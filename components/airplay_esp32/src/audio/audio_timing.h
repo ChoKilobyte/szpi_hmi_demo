@@ -81,6 +81,7 @@ typedef struct {
   // one UART write per dropped frame.
   uint32_t late_drop_count;
   bool late_drop_active;
+  int64_t late_drop_started_us; /* 连续 late 看门狗：超过 2s 必须重锚，不能无限丢帧 */
 } audio_timing_t;
 
 void audio_timing_init(audio_timing_t *timing, size_t pending_capacity);

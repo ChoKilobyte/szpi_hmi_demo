@@ -49,6 +49,7 @@ static const char *TAG = "airplay";
 typedef enum {
     SESSION_CMD_BEGIN = 0,
     SESSION_CMD_END,
+    SESSION_CMD_RETRY_END,
 } session_cmd_t;
 
 static airplay_config_t s_cfg;
@@ -57,6 +58,7 @@ static bool s_running = false;
 static volatile bool s_session_active = false;
 static volatile bool s_rtsp_connected = false;
 static QueueHandle_t s_session_q = NULL;
+static volatile bool s_stop_retry_pending = false;
 
 /* 看门狗：用音频包计数判断"真的有流"，不依赖 RTSP 命令时序 */
 static uint32_t s_last_packets = 0;
@@ -175,41 +177,63 @@ void airplay_esp32_log_headroom(const char *when)
              (unsigned)free_after, (unsigned)largest_after);
 }
 
+static esp_err_t session_audio_end(void)
+{
+    /* main 的 audio_end 会在同一仲裁锁内完成停写和 codec/PA 切换。 */
+    if (s_cfg.audio_end) return s_cfg.audio_end();
+    return audio_output_set_active(false);
+}
+
 static void session_task(void *arg)
 {
     (void)arg;
     session_cmd_t cmd;
     for (;;) {
-        if (xQueueReceive(s_session_q, &cmd, portMAX_DELAY) != pdTRUE) continue;
+        TickType_t wait = s_stop_retry_pending ? pdMS_TO_TICKS(100) : portMAX_DELAY;
+        if (xQueueReceive(s_session_q, &cmd, wait) != pdTRUE) {
+            if (!s_stop_retry_pending) continue;
+            cmd = SESSION_CMD_RETRY_END;
+        }
 
         if (cmd == SESSION_CMD_BEGIN) {
-            log_mem_step("session begin");
-            if (s_cfg.audio_begin) {
-                esp_err_t err = s_cfg.audio_begin();
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "audio_begin 失败：%s", esp_err_to_name(err));
+            /* 上一轮停写若尚未确认，先完成清场，绝不在旧写任务上重开 44.1k。 */
+            if (s_stop_retry_pending) {
+                esp_err_t stop_err = session_audio_end();
+                if (stop_err != ESP_OK) {
+                    ESP_LOGW(TAG, "上轮停写仍未确认，推迟本轮激活：%s", esp_err_to_name(stop_err));
+                    continue;
                 }
+                s_stop_retry_pending = false;
             }
-            esp_err_t output_err = audio_output_set_active(true); /* 播放任务开始写 DMA */
+
+            log_mem_step("session begin");
+            esp_err_t output_err = s_cfg.audio_begin ? s_cfg.audio_begin()
+                                                     : audio_output_set_active(true);
             if (output_err != ESP_OK) {
-                ESP_LOGE(TAG, "播放激活失败：%s", esp_err_to_name(output_err));
-            } else {
-                ESP_LOGI(TAG, "AirPlay 会话开始（I2S 44.1kHz，播放任务已激活）");
+                /* 失败即中止激活；回调负责保持 PA off，并恢复本机输出参数。 */
+                ESP_LOGE(TAG, "audio_begin/播放激活失败：%s", esp_err_to_name(output_err));
+                esp_err_t stop_err = session_audio_end();
+                s_stop_retry_pending = stop_err != ESP_OK;
+                if (s_cfg.on_event) s_cfg.on_event(AIRPLAY_EVT_SESSION_END, 0, 0, NULL);
+                continue;
             }
+            ESP_LOGI(TAG, "AirPlay 会话开始（I2S 44.1kHz，播放任务已激活）");
             if (s_cfg.on_event) s_cfg.on_event(AIRPLAY_EVT_SESSION_BEGIN, 0, 0, NULL);
         } else {
-            /* playback_lock 释放后才进入 audio_out 的 s_lock，禁止反向嵌套。 */
-            esp_err_t output_err = audio_output_set_active(false); /* 先停写，再切回 16k */
+            esp_err_t output_err = session_audio_end();
             if (output_err != ESP_OK) {
-                ESP_LOGE(TAG, "停写未确认，保持当前 codec：%s", esp_err_to_name(output_err));
-            } else if (s_cfg.audio_end) {
-                esp_err_t err = s_cfg.audio_end();
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "audio_end 失败：%s", esp_err_to_name(err));
-                }
+                /* 待办不随队列 reset 丢失：每 100ms 重试停写、DMA/flush/cursor 和 codec 清场。 */
+                s_stop_retry_pending = true;
+                ESP_LOGW(TAG, "停写未确认，100ms 后重试完整清场：%s",
+                         esp_err_to_name(output_err));
+            } else {
+                s_stop_retry_pending = false;
+                ESP_LOGI(TAG, "AirPlay 会话输出已收回本机（I2S 16kHz）");
             }
-            if (s_cfg.on_event) s_cfg.on_event(AIRPLAY_EVT_SESSION_END, 0, 0, NULL);
-            ESP_LOGI(TAG, "AirPlay 会话结束（I2S 16kHz）");
+            if (cmd == SESSION_CMD_END) {
+                /* END 事件只投一次；RETRY 仅做后台清场，不重复刷 UI。 */
+                if (s_cfg.on_event) s_cfg.on_event(AIRPLAY_EVT_SESSION_END, 0, 0, NULL);
+            }
         }
     }
 }
@@ -453,11 +477,31 @@ bool airplay_esp32_session_active(void)
     return s_session_active;
 }
 
-esp_err_t airplay_esp32_set_output_active(bool active)
+static esp_err_t output_active_arbitrated(bool active, bool full_flush)
 {
     if (!s_session_active && active) return ESP_ERR_INVALID_STATE;
-    /* 告警暂停保留锚点；真正的会话结束仍走 set_active(false) 完整清场。 */
-    return active ? audio_output_set_active(true) : audio_output_pause();
+    esp_err_t ret = active ? audio_output_set_active(true)
+                           : (full_flush ? audio_output_set_active(false)
+                                         : audio_output_pause());
+    if (!active) {
+        s_stop_retry_pending = ret != ESP_OK;
+        if (ret != ESP_OK && s_session_q) {
+            session_cmd_t retry = SESSION_CMD_RETRY_END;
+            xQueueSend(s_session_q, &retry, 0); /* 队列满时 100ms 超时仍会重试 */
+        }
+    }
+    return ret;
+}
+
+esp_err_t airplay_esp32_set_output_active(bool active)
+{
+    /* 告警暂停保留锚点；真正的会话结束走下面的完整清场入口。 */
+    return output_active_arbitrated(active, false);
+}
+
+esp_err_t airplay_esp32_set_session_output_active(bool active)
+{
+    return output_active_arbitrated(active, true);
 }
 
 /*---------------- 会话期远程控制（DACP） ----------------*/

@@ -38,12 +38,11 @@ typedef enum {
     INTENT_ALERT_DISMISS,// 解除告警（[知道了] / 告警时短按 BOOT）
     INTENT_VOL_UP,       // 音量+
     INTENT_VOL_DN,       // 音量-
-    INTENT_VOL_SET,      // payload = 0..100（设置页/音乐页滑条）
+    INTENT_VOL_SET,      // payload = 0..100（本机/远端音量同步）
     INTENT_BRIGHTNESS_SET, // payload = 10..100（设置页亮度滑条）
     INTENT_MUSIC_NEXT,   // 下一首（⏭ / 摇晃 同一路由）
     INTENT_MUSIC_PREV,   // 上一首（⏮；>3s 先回本曲开头）
     INTENT_MUSIC_TOGGLE, // 播放/暂停
-    INTENT_IDENTITY_SET, // payload = 0爸爸/1妈妈/2访客
     INTENT_NAV_PAGE,     // payload = 页号（页点/按键快捷跳转）
     INTENT_DEVICE_TOGGLE,// payload = 设备序号（设备页开关，模拟回执）
     /* 网络（wifi_net.c 投递；payload 含义见注释） */
@@ -90,7 +89,6 @@ typedef enum {
     UI_EVT_CHAT_ADD_ME,  // text：我的气泡（右对齐灰）
     UI_EVT_NAV,          // arg1 = 页号
     UI_EVT_VOLUME,       // arg1 = 0..100：音乐页音量同步
-    UI_EVT_IDENTITY,     // arg1 = 0..2
     UI_EVT_MUSIC_NEXT,   // 曲名横向滑动动画 + 进度清零
     UI_EVT_MUSIC_PREV,   // 上一首（反向滑动）；本地演示用
     UI_EVT_WRAP_TEST,    // arg1 = 1 首页→末页 / 0 末页→首页（HMI_UI_STRESS 回归用）
