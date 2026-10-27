@@ -1,0 +1,843 @@
+#include <stdio.h>
+#include <math.h>
+#include <stdlib.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "driver/gpio.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_lvgl_port.h"
+#include "jpeg_decoder.h"
+
+#include "esp32_s3_szp.h"
+#include "ui_intent.h"
+#include "ui_fonts.h"
+#include "ui_mascot.h"
+#include "ui_theme.h"
+#include "ui_status_bar.h"
+#include "ui_pages.h"
+#include "ui_alert.h"
+#include "ui_toast.h"
+#include "ui_page_settings.h"
+#include "tone_gen.h"
+#include "gesture.h"
+#include "wifi_net.h"
+#include "audio_out.h"
+#include "airplay_esp32.h"
+#include "orientation.h"
+
+static const char *TAG = "hmi_demo";
+
+/* 整页切换压力测试（回归用，默认关闭；置 1 后开机 6s 起每 400ms 切一页，共 60 次） */
+#define HMI_UI_STRESS 0
+
+/* 核间分工（与 components/airplay_esp32/src/airplay_tasks.h 保持一致）：
+ * Core 0 = UI（LVGL/手势/按键），Core 1 = 音频（AirPlay + 麦克风 + 提示音） */
+#if CONFIG_FREERTOS_UNICORE
+#define HMI_UI_CORE    0
+#define HMI_AUDIO_CORE 0
+#else
+#define HMI_UI_CORE    0
+#define HMI_AUDIO_CORE 1
+#endif
+
+/*---------------- 全局状态（状态单一数据源，§5 两条纪律之一） ----------------*/
+static ui_state_t s_state = UI_STATE_IDLE;
+static int s_volume = 70;
+static int s_brightness = 100;
+static bool s_music_playing = false;
+
+/*---------------- 流程定时器（超时把意图投回总线，状态机全在路由器一处） ----------------*/
+static esp_timer_handle_t s_listen_timer;   // 聆听 5s
+static esp_timer_handle_t s_think_timer;    // 思考 1.5s
+static esp_timer_handle_t s_speak_timer;    // 播报 1.6s（合成旋律时长）
+static esp_timer_handle_t s_dev_timer[3];   // 设备开关 0.5s 模拟回执
+
+static void timer_cb_listen(void *arg) { (void)arg; intent_post(INTENT_T_LISTEN_END, 0); }
+static void timer_cb_think(void *arg)  { (void)arg; intent_post(INTENT_T_THINK_END, 0); }
+static void timer_cb_speak(void *arg)  { (void)arg; intent_post(INTENT_T_SPEAK_END, 0); }
+static void timer_cb_dev(void *arg)
+{
+    int dev = (int)(intptr_t)arg;
+    ui_post_evt(UI_EVT_DEVICE_ACK, dev, NULL);   // 模拟回执到达（ui_post_evt 线程安全）
+}
+
+static void timers_init(void)
+{
+    const esp_timer_create_args_t a1 = { .callback = timer_cb_listen, .name = "listen" };
+    const esp_timer_create_args_t a2 = { .callback = timer_cb_think,  .name = "think" };
+    const esp_timer_create_args_t a3 = { .callback = timer_cb_speak,  .name = "speak" };
+    ESP_ERROR_CHECK(esp_timer_create(&a1, &s_listen_timer));
+    ESP_ERROR_CHECK(esp_timer_create(&a2, &s_think_timer));
+    ESP_ERROR_CHECK(esp_timer_create(&a3, &s_speak_timer));
+    for (int i = 0; i < 3; i++) {
+        const esp_timer_create_args_t ad = { .callback = timer_cb_dev, .arg = (void *)(intptr_t)i, .name = "dev" };
+        ESP_ERROR_CHECK(esp_timer_create(&ad, &s_dev_timer[i]));
+    }
+}
+
+static void arm(esp_timer_handle_t t, uint64_t ms)
+{
+    esp_timer_stop(t);
+    ESP_ERROR_CHECK(esp_timer_start_once(t, ms * 1000));
+}
+
+/*---------------- 真实麦克风 RMS（聆听音量条的数据源，§3.4） ----------------*/
+static TaskHandle_t s_mic_task = NULL;
+
+static void mic_rms_task(void *arg)
+{
+    (void)arg;
+    int16_t buf[512];   // 256 帧立体声 ≈ 16ms
+    for (;;) {
+        /* 读失败（如 AirPlay 会话期间录音口被关闭）时退让，别空转烧 CPU */
+        if (bsp_get_feed_data(true, buf, sizeof(buf)) != ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        int64_t acc = 0;
+        for (int i = 0; i < 256; i++) {
+            int32_t v = buf[2 * i];     // 取左通道
+            acc += v * v;
+        }
+        int rms = (int)sqrt((double)(acc / 256));
+        int level = rms * 100 / 3000;   // 经验映射：说话声 → 0~100
+        if (level > 100) level = 100;
+        ui_post_evt(UI_EVT_RMS, level, NULL);
+    }
+}
+
+static void mic_rms_start(void)
+{
+    if (s_mic_task == NULL) {
+        /* 音频核：与 AirPlay 播放同核，避免读麦克风时打断 UI */
+        xTaskCreatePinnedToCore(mic_rms_task, "mic_rms", 4096, NULL, 5, &s_mic_task,
+                                HMI_AUDIO_CORE);
+        ESP_LOGI("tasks", "mic_rms: core=%d prio=5", HMI_AUDIO_CORE);
+    }
+}
+
+static void mic_rms_stop(void)
+{
+    if (s_mic_task) {
+        vTaskDelete(s_mic_task);   // 阻塞在 I2S 读里也没关系，驱动与任务无耦合
+        s_mic_task = NULL;
+        ui_post_evt(UI_EVT_RMS, 0, NULL);
+    }
+}
+
+/*---------------- BOOT 键（GPIO0 上拉，下降沿中断；短按=PTT，长按3s=告警演示） ----------------*/
+#define BOOT_GPIO        GPIO_NUM_0
+#define LONG_PRESS_MS    3000
+
+static QueueHandle_t s_boot_q = NULL;
+
+static void IRAM_ATTR boot_isr(void *arg)
+{
+    (void)arg;
+    uint32_t n = 1;
+    xQueueSendFromISR(s_boot_q, &n, NULL);
+}
+
+static void boot_task(void *arg)
+{
+    (void)arg;
+    uint32_t n;
+#if CONFIG_HMI_ORIENT_DEBUG_CYCLE
+    int64_t last_click_us = 0;
+#endif
+    for (;;) {
+        if (xQueueReceive(s_boot_q, &n, portMAX_DELAY) != pdTRUE) continue;
+        vTaskDelay(pdMS_TO_TICKS(30));                 // 消抖
+        if (gpio_get_level(BOOT_GPIO) != 0) continue;  // 抖动，忽略
+
+        int held_ms = 0;
+        bool long_fired = false;
+        while (gpio_get_level(BOOT_GPIO) == 0) {       // 等松开
+            vTaskDelay(pdMS_TO_TICKS(50));
+            held_ms += 50;
+            if (!long_fired && held_ms >= LONG_PRESS_MS) {
+                long_fired = true;
+                intent_post(INTENT_ALERT_DEMO, 0);     // 长按 3s：告警演示
+            }
+        }
+        if (!long_fired) {
+#if CONFIG_HMI_ORIENT_DEBUG_CYCLE
+            /* 调试：双击 BOOT 强制切 0°↔180°，用来验证旋转渲染/触摸同步。
+             * 注意第一次点击仍会进聆听（PTT），这是调试开关打开时的预期行为。 */
+            int64_t now = esp_timer_get_time();
+            if (last_click_us != 0 && (now - last_click_us) < 400000) {
+                last_click_us = 0;
+                intent_post(INTENT_ROTATE_DEBUG_NEXT, 0);
+                continue;
+            }
+            last_click_us = now;
+#endif
+            intent_post(INTENT_PTT, 0);                // 短按：PTT 进聆听
+        }
+    }
+}
+
+static void boot_key_init(void)
+{
+    gpio_config_t io = {
+        .intr_type = GPIO_INTR_NEGEDGE,
+        .mode = GPIO_MODE_INPUT,
+        .pin_bit_mask = 1ULL << BOOT_GPIO,
+        .pull_down_en = 0,
+        .pull_up_en = 1,
+    };
+    gpio_config(&io);
+    s_boot_q = xQueueCreate(4, sizeof(uint32_t));
+    /* UI 核：按键回调只投意图，和 UI 一起留在 Core 0 */
+    xTaskCreatePinnedToCore(boot_task, "boot_task", 2560, NULL, 6, NULL, HMI_UI_CORE);
+    ESP_LOGI("tasks", "boot_task: core=%d prio=6", HMI_UI_CORE);
+    if (gpio_install_isr_service(0) != ESP_OK) {
+        ESP_LOGW(TAG, "isr service already installed");
+    }
+    gpio_isr_handler_add(BOOT_GPIO, boot_isr, NULL);
+}
+
+/*---------------- AirPlay 接入：事件→意图，网络就绪→起服务 ----------------*/
+
+/* 封面解码请求（组件缓冲里的 JPEG → PSRAM RGB565 → LVGL 图像描述符） */
+typedef struct {
+    int len;        /* JPEG 字节数 */
+    int version;    /* 组件侧版本号，用于去重/丢弃过期请求 */
+} artwork_req_t;
+
+static QueueHandle_t s_artwork_q = NULL;
+
+static void artwork_decode_task(void *arg)
+{
+    (void)arg;
+    artwork_req_t req;
+    for (;;) {
+        if (xQueueReceive(s_artwork_q, &req, portMAX_DELAY) != pdTRUE) continue;
+        if (req.len <= 0 || req.len > 1536 * 1024) continue;
+
+        uint8_t *jpg = heap_caps_malloc((size_t)req.len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (jpg == NULL) {
+            jpg = heap_caps_malloc((size_t)req.len, MALLOC_CAP_DEFAULT);
+        }
+        if (jpg == NULL) {
+            ESP_LOGW(TAG, "封面 JPEG 缓冲分配失败（%d B）", req.len);
+            continue;
+        }
+        size_t got = airplay_esp32_copy_artwork(jpg, (size_t)req.len);
+        if (got == 0) {
+            heap_caps_free(jpg);
+            continue;   /* 组件侧已被新一轮封面替换/清除 */
+        }
+
+        esp_jpeg_image_cfg_t cfg = {
+            .indata = jpg,
+            .indata_size = (uint32_t)got,
+            .out_format = JPEG_IMAGE_FORMAT_RGB565,
+            /* LV_COLOR_16_SWAP=y：LVGL 期望高字节在前，让解码器直接换字节 */
+            .flags.swap_color_bytes = 1,
+        };
+
+        /* 选缩放：从 1:1 往 1/8 找第一个能塞进 128×128 的档位（保证清晰度） */
+        static const esp_jpeg_image_scale_t scales[] = {
+            JPEG_IMAGE_SCALE_0, JPEG_IMAGE_SCALE_1_2,
+            JPEG_IMAGE_SCALE_1_4, JPEG_IMAGE_SCALE_1_8,
+        };
+        esp_jpeg_image_output_t info = {0};
+        esp_jpeg_image_output_t pick = {0};
+        esp_jpeg_image_scale_t pick_scale = JPEG_IMAGE_SCALE_1_8;
+        esp_err_t err = ESP_FAIL;
+        for (int i = 0; i < 4; i++) {
+            cfg.out_scale = scales[i];
+            esp_jpeg_image_output_t inf = {0};
+            if (esp_jpeg_get_image_info(&cfg, &inf) != ESP_OK) continue;
+            if (inf.width > 128 || inf.height > 128) continue;
+            pick = inf;
+            pick_scale = scales[i];
+            err = ESP_OK;
+            break;
+        }
+        if (err != ESP_OK) {
+            cfg.out_scale = JPEG_IMAGE_SCALE_1_8;   /* 超大图兜底 */
+            if (esp_jpeg_get_image_info(&cfg, &pick) != ESP_OK) {
+                ESP_LOGW(TAG, "封面尺寸解析失败（%zu B）", got);
+                heap_caps_free(jpg);
+                continue;
+            }
+            pick_scale = JPEG_IMAGE_SCALE_1_8;
+        }
+        cfg.out_scale = pick_scale;
+
+        uint8_t *rgb = heap_caps_malloc(pick.output_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (rgb == NULL) {
+            rgb = heap_caps_malloc(pick.output_len, MALLOC_CAP_DEFAULT);
+        }
+        if (rgb == NULL) {
+            ESP_LOGW(TAG, "封面 RGB565 缓冲分配失败（%zu B）", pick.output_len);
+            heap_caps_free(jpg);
+            continue;
+        }
+
+        cfg.outbuf = rgb;
+        cfg.outbuf_size = (uint32_t)pick.output_len;
+        err = esp_jpeg_decode(&cfg, &info);
+        heap_caps_free(jpg);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "封面解码失败：%s（%zu B）", esp_err_to_name(err), got);
+            heap_caps_free(rgb);
+            continue;
+        }
+
+        lv_img_dsc_t *dsc = calloc(1, sizeof(*dsc));
+        if (dsc == NULL) {
+            heap_caps_free(rgb);
+            continue;
+        }
+        dsc->header.cf = LV_IMG_CF_TRUE_COLOR;
+        dsc->header.w = info.width;
+        dsc->header.h = info.height;
+        dsc->data_size = info.output_len;
+        dsc->data = rgb;
+
+        ESP_LOGI(TAG, "封面解码完成：%ux%u（%zu B RGB565），投给音乐页",
+                 info.width, info.height, info.output_len);
+        if (!ui_post_evt2(UI_EVT_MUSIC_ARTWORK, (int)(intptr_t)dsc, req.version, NULL)) {
+            heap_caps_free(rgb);
+            free(dsc);
+        }
+    }
+}
+
+/* 组件回调（组件内部任务上下文）：只投意图，不做重活 */
+static void airplay_on_event(airplay_evt_t evt, int value, int value2, const char *text)
+{
+    switch (evt) {
+    case AIRPLAY_EVT_SESSION_BEGIN: intent_post(INTENT_AIRPLAY_BEGIN, 0); break;
+    case AIRPLAY_EVT_SESSION_END:   intent_post(INTENT_AIRPLAY_END, 0); break;
+    case AIRPLAY_EVT_PLAYING:       intent_post(INTENT_AIRPLAY_PLAYING, 1); break;
+    case AIRPLAY_EVT_PAUSED:        intent_post(INTENT_AIRPLAY_PLAYING, 0); break;
+    case AIRPLAY_EVT_METADATA:      intent_post_text(INTENT_AIRPLAY_META, 0, text); break;
+    case AIRPLAY_EVT_PROGRESS:      intent_post2(INTENT_AIRPLAY_PROGRESS, value, value2); break;
+    case AIRPLAY_EVT_ARTWORK:
+        if (s_artwork_q) {
+            artwork_req_t req = { .len = value, .version = value2 };
+            if (xQueueSend(s_artwork_q, &req, 0) != pdTRUE) {
+                ESP_LOGW(TAG, "封面请求队列满，丢弃（len=%d）", value);
+            }
+        }
+        break;
+    default: break;
+    }
+}
+
+/* 会话边界交给仲裁层：切 44.1k / 关麦克风 / 功放 */
+static esp_err_t airplay_audio_begin(void) { return audio_out_airplay_begin(); }
+static esp_err_t airplay_audio_end(void)   { return audio_out_airplay_end(); }
+
+static QueueHandle_t s_airplay_svc_q = NULL;
+
+/* 独立任务起服务：PTP/HAP/mDNS/RTSP 初始化耗时较长，别卡住意图路由 */
+static void airplay_service_task(void *arg)
+{
+    (void)arg;
+    uint8_t cmd;
+    for (;;) {
+        if (xQueueReceive(s_airplay_svc_q, &cmd, portMAX_DELAY) != pdTRUE) continue;
+
+        if (airplay_esp32_is_running()) continue;
+
+        /* mDNS 广播依赖 IP：拿到 IP 后可能还要等 mDNS 栈就绪，重试几次 */
+        esp_err_t err = ESP_FAIL;
+        for (int i = 0; i < 5 && err != ESP_OK; i++) {
+            err = airplay_esp32_start();
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "AirPlay 服务启动失败，1s 后重试：%s", esp_err_to_name(err));
+                vTaskDelay(pdMS_TO_TICKS(1000));
+            }
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "AirPlay 服务未能启动");
+        }
+    }
+}
+
+static void airplay_net_ready(void)
+{
+    if (s_airplay_svc_q) {
+        uint8_t cmd = 1;
+        xQueueSend(s_airplay_svc_q, &cmd, 0);
+    }
+}
+
+#if HMI_UI_STRESS
+/* 压力测试：每 400ms 切一页（等价于连续滑屏），共 60 次 ≈ 24s。
+ * 只投意图，不碰控件，符合 LVGL 单线程纪律。 */
+static void ui_stress_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(6000));   /* 等 UI / AirPlay 服务起完 */
+    ESP_LOGI(TAG, "UI stress: start 60 switches");
+    int page = 0;
+    for (int i = 0; i < 60; i++) {
+        page = (page + 1) % UI_PAGE_COUNT;
+        intent_post(INTENT_NAV_PAGE, page);
+        vTaskDelay(pdMS_TO_TICKS(400));
+    }
+    ESP_LOGI(TAG, "UI stress: 60 page switches done");
+    /* 纵向循环回归：首页下拉 → 末页；末页上推 → 首页 */
+    vTaskDelay(pdMS_TO_TICKS(600));
+    intent_post(INTENT_NAV_PAGE, UI_PAGE_HOME);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    ESP_LOGI(TAG, "UI stress: wrap first->last");
+    ui_post_evt(UI_EVT_WRAP_TEST, 1, NULL);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    ESP_LOGI(TAG, "UI stress: wrap last->first");
+    ui_post_evt(UI_EVT_WRAP_TEST, 0, NULL);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    ESP_LOGI(TAG, "UI stress: wrap tests done");
+    vTaskDelete(NULL);
+}
+#endif
+
+/* 远端音量轮询：AirPlay 的 SET_PARAMETER volume 只更新连接内的 Q15 值，
+ * 没有事件回调，这里每 500ms 采样一次，变化就同步到「音量单一数据源」。 */
+static void airplay_volume_task(void *arg)
+{
+    (void)arg;
+    int last = -1;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        /* 只在会话进行中同步：空闲时 airplay_get_volume_q15() 返回的是
+         * 「新客户端的默认 50%」，拿它覆盖本机音量会误改用户设置。 */
+        if (!audio_out_airplay_active()) {
+            last = -1;
+            continue;
+        }
+        int vol = airplay_esp32_volume_percent();
+        if (vol < 0 || vol == last) continue;
+        last = vol;
+        intent_post(INTENT_AIRPLAY_VOLUME, vol);
+    }
+}
+
+static void airplay_init(void)
+{
+    /* 仲裁层补一次初始化（app_main 开头已建好互斥锁，这里幂等） */
+    ESP_ERROR_CHECK(audio_out_init());
+
+    s_airplay_svc_q = xQueueCreate(2, sizeof(uint8_t));
+    /* AirPlay 的三个辅助任务全部归音频核 */
+    xTaskCreatePinnedToCore(airplay_service_task, "airplay_svc", 4096, NULL, 4, NULL,
+                            HMI_AUDIO_CORE);
+    xTaskCreatePinnedToCore(airplay_volume_task, "ap_vol", 2560, NULL, 3, NULL,
+                            HMI_AUDIO_CORE);
+
+    /* 封面解码任务：JPEG → RGB565（PSRAM），不在路由器/LVGL 任务里做重活。
+     * 归音频核、最低优先级（2）：一次解码几十~几百 ms，绝不能挡 UI。 */
+    s_artwork_q = xQueueCreate(4, sizeof(artwork_req_t));
+    xTaskCreatePinnedToCore(artwork_decode_task, "ap_art", 3584, NULL, 2, NULL,
+                            HMI_AUDIO_CORE);
+    ESP_LOGI("tasks", "airplay_svc/ap_vol/ap_art: core=%d prio=4/3/2", HMI_AUDIO_CORE);
+
+    const airplay_config_t cfg = {
+        .i2s_tx_handle = bsp_i2s_get_tx_handle(),
+        .audio_begin = airplay_audio_begin,
+        .audio_end = airplay_audio_end,
+        .on_event = airplay_on_event,
+    };
+    esp_err_t err = airplay_esp32_init(&cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "AirPlay 初始化失败：%s", esp_err_to_name(err));
+    }
+}
+
+/*---------------- 意图路由器（mainTask 内）：(当前状态, 意图) → 动作 ----------------*/
+
+static void enter_listening(void)
+{
+    s_state = UI_STATE_LISTENING;
+    ui_post_evt(UI_EVT_STATE, s_state, NULL);
+    ui_post_evt(UI_EVT_NAV, UI_PAGE_CHAT, NULL);     // 聊天页弹出
+    ui_post_evt(UI_EVT_RIPPLE, 0, NULL);             // 绿色波纹
+    tone_play(TONE_DING);                            // “叮”
+    mic_rms_start();                                 // 真实麦克风 RMS → 音量条
+    arm(s_listen_timer, 5000);                       // 5s 静默窗口
+}
+
+static void alert_dismiss(void)
+{
+    tone_stop();
+    pa_en(0);
+    ui_post_evt(UI_EVT_ALERT_HIDE, 0, NULL);
+    s_state = UI_STATE_IDLE;
+    ui_post_evt(UI_EVT_STATE, s_state, NULL);
+}
+
+static void intent_router(const intent_t *it)
+{
+    /* 告警态下只有解除入口有效（§2.3：告警打断一切） */
+    if (s_state == UI_STATE_ALERT) {
+        if (it->type == INTENT_ALERT_DISMISS || it->type == INTENT_PTT || it->type == INTENT_WAKE) {
+            ESP_LOGI(TAG, "alert dismissed");
+            alert_dismiss();
+        }
+        return;
+    }
+
+    switch (it->type) {
+    case INTENT_WAKE:
+    case INTENT_PTT:
+        if (s_state == UI_STATE_IDLE || s_state == UI_STATE_SPEAKING) {
+            if (s_state == UI_STATE_SPEAKING) {
+                tone_stop();                          // barge-in：停播报
+                esp_timer_stop(s_speak_timer);
+            }
+            ESP_LOGI(TAG, "-> LISTENING");
+            enter_listening();
+        } else if (s_state == UI_STATE_LISTENING) {
+            intent_post(INTENT_T_LISTEN_END, 0);      // 再按一下 = 说完
+        }
+        break;
+
+    case INTENT_T_LISTEN_END:
+        if (s_state != UI_STATE_LISTENING) break;
+        mic_rms_stop();
+        s_state = UI_STATE_THINKING;
+        ui_post_evt(UI_EVT_STATE, s_state, NULL);
+        ui_post_evt(UI_EVT_CHAT_ADD_ME, 0, "有点热");  // 假用户语音
+        arm(s_think_timer, 1500);
+        ESP_LOGI(TAG, "-> THINKING");
+        break;
+
+    case INTENT_T_THINK_END:
+        if (s_state != UI_STATE_THINKING) break;
+        s_state = UI_STATE_SPEAKING;
+        ui_post_evt(UI_EVT_STATE, s_state, NULL);
+        ui_post_evt(UI_EVT_CHAT_ADD_AI, 0, "爸爸，现在体感29度，比较热，空调已开。");
+        tone_play(TONE_TTS);                          // 合成旋律当 TTS
+        arm(s_speak_timer, 1600);
+        ESP_LOGI(TAG, "-> SPEAKING");
+        break;
+
+    case INTENT_T_SPEAK_END:
+        if (s_state != UI_STATE_SPEAKING) break;
+        s_state = UI_STATE_IDLE;
+        ui_post_evt(UI_EVT_STATE, s_state, NULL);
+        ESP_LOGI(TAG, "-> IDLE");
+        break;
+
+    case INTENT_FLIP_DOWN:
+        tone_set_muted(true);
+        tone_stop();
+        pa_en(0);
+        bsp_display_backlight_off();
+        ui_post_evt(UI_EVT_TOAST, 0, "已静音");
+        ESP_LOGI(TAG, "flip down: mute+screen off");
+        break;
+
+    case INTENT_FLIP_UP:
+    case INTENT_PICKUP:
+        bsp_display_brightness_set(s_brightness);     // 背光恢复
+        if (it->type == INTENT_FLIP_UP) {
+            tone_set_muted(false);
+            ui_post_evt(UI_EVT_TOAST, 0, "取消静音");
+        }
+        break;
+
+    case INTENT_SHAKE:
+        /* 摇晃 = 下一首（只在音乐页生效，防误触）。
+         * AirPlay 会话中 INTENT_MUSIC_NEXT 会转到 DACP，这里不再提前 break。 */
+        if (ui_pages_current() == UI_PAGE_MUSIC) {
+            intent_post(INTENT_MUSIC_NEXT, 0);
+        }
+        break;
+
+    case INTENT_MUSIC_NEXT:
+        if (airplay_esp32_remote_next()) {
+            /* 会话中：只发 DACP，不覆盖手机推来的真实曲名 */
+            ui_post_evt(UI_EVT_TOAST, 0, "下一首");
+        } else {
+            ui_post_evt(UI_EVT_MUSIC_NEXT, 0, NULL);
+            ui_post_evt(UI_EVT_TOAST, 0, "下一首");
+        }
+        break;
+
+    case INTENT_MUSIC_PREV:
+        if (airplay_esp32_remote_prev()) {
+            ui_post_evt(UI_EVT_TOAST, 0, "上一首");
+        } else {
+            ui_post_evt(UI_EVT_MUSIC_PREV, 0, NULL);
+            ui_post_evt(UI_EVT_TOAST, 0, "上一首");
+        }
+        break;
+
+    case INTENT_MUSIC_TOGGLE:
+        if (airplay_esp32_remote_play_pause()) {
+            /* DACP 已发：手机端通常不会回 RTSP PLAYING/PAUSED，
+             * 本地乐观翻转一次，保证按钮/状态栏立即响应。 */
+            s_music_playing = !s_music_playing;
+            ui_post_evt(UI_EVT_MUSIC_PLAYING, s_music_playing, NULL);
+            ui_post_evt(UI_EVT_TOAST, 0, s_music_playing ? "播放" : "暂停");
+        } else if (airplay_esp32_session_active()) {
+            /* 会话中但没有 DACP：组件已退化为本机静音，并会回发 PLAYING/PAUSED */
+            ui_post_evt(UI_EVT_TOAST, 0, "已切换静音");
+        } else {
+            s_music_playing = !s_music_playing;
+            ui_post_evt(UI_EVT_MUSIC_PLAYING, s_music_playing, NULL);
+            ui_post_evt(UI_EVT_TOAST, 0, s_music_playing ? "播放" : "暂停");
+        }
+        break;
+
+    case INTENT_ALERT_DEMO:
+        mic_rms_stop();
+        esp_timer_stop(s_listen_timer);
+        esp_timer_stop(s_think_timer);
+        esp_timer_stop(s_speak_timer);
+        tone_stop();
+        s_state = UI_STATE_ALERT;
+        ui_post_evt(UI_EVT_STATE, s_state, NULL);
+        ui_post_evt(UI_EVT_ALERT_SHOW, 0, NULL);
+        tone_play(TONE_SIREN);                        // 循环警报，直到解除
+        ESP_LOGI(TAG, "-> ALERT");
+        break;
+
+    case INTENT_ALERT_DISMISS:
+        break;   // 非告警态忽略
+
+    case INTENT_VOL_SET:
+    case INTENT_VOL_UP:
+    case INTENT_VOL_DN: {
+        int v = s_volume;
+        if (it->type == INTENT_VOL_SET) v = it->payload;
+        else if (it->type == INTENT_VOL_UP) v += 10;
+        else v -= 10;
+        if (v > 100) v = 100;
+        if (v < 0) v = 0;
+        s_volume = v;
+        audio_out_set_hw_volume(v);                   // 真实调 ES8311（经仲裁层，会话中不重复衰减）
+        ui_post_evt(UI_EVT_VOLUME, v, NULL);          // 状态栏/音乐页/设置页三处同步
+        if (v == 0) {
+            ui_post_evt(UI_EVT_TOAST, 0, "已静音");
+        }
+        break;
+    }
+
+    case INTENT_BRIGHTNESS_SET:
+        s_brightness = it->payload;
+        if (s_brightness < 10) s_brightness = 10;
+        if (s_brightness > 100) s_brightness = 100;
+        bsp_display_brightness_set(s_brightness);     // 真实调 LEDC 背光
+        break;
+
+    case INTENT_IDENTITY_SET:
+        ui_post_evt(UI_EVT_IDENTITY, it->payload, NULL);
+        ui_post_evt(UI_EVT_TOAST, 0, "已切换");
+        break;
+
+    case INTENT_NAV_PAGE:
+        ui_post_evt(UI_EVT_NAV, it->payload, NULL);
+        break;
+
+    case INTENT_DEVICE_TOGGLE:
+        ui_post_evt(UI_EVT_DEVICE_SPIN, it->payload, NULL);
+        arm(s_dev_timer[it->payload], 500);           // 0.5s 模拟回执
+        break;
+
+    /*---------------- 网络：Wi-Fi 状态与 SNTP 对时 ----------------*/
+    case INTENT_NET_UP: {
+        wifi_net_status_t st;
+        wifi_net_get_status(&st);
+        char info[64];
+        snprintf(info, sizeof(info), "%s|%s", st.ssid, st.ip);
+        ui_post_evt(UI_EVT_NET_STATE, 1, info);       // 状态栏在线点变绿 + 设置页显示真实 SSID/IP
+        ui_post_evt(UI_EVT_TOAST, 0, "已联网");
+        ESP_LOGI(TAG, "net up: %s ip=%s rssi=%d", st.ssid, st.ip, it->payload);
+        airplay_net_ready();                          // 有 IP 了：拉起 AirPlay 服务（RTSP + mDNS）
+        break;
+    }
+
+    case INTENT_NET_DOWN:
+        ui_post_evt(UI_EVT_NET_STATE, 0, "");         // 离线态：点变灰、设置页显示"重连中"
+        ui_post_evt(UI_EVT_TOAST, 0, "重连中");
+        ESP_LOGW(TAG, "net down (reason %d)", it->payload);
+        break;
+
+    case INTENT_TIME_SYNCED:
+        ui_post_evt(UI_EVT_TIME_SYNCED, 1, NULL);     // 假时钟无缝切真实时间
+        ESP_LOGI(TAG, "clock switched to real time");
+        break;
+
+    /*---------------- AirPlay 会话（airplay_esp32 组件经 airplay_on_event 投递） ----------------*/
+    case INTENT_AIRPLAY_BEGIN:
+        s_music_playing = true;
+        ui_post_evt(UI_EVT_AIRPLAY, 1, NULL);         // 来源行「已连接」+ 状态色变紫
+        ui_post_evt(UI_EVT_MUSIC_PLAYING, 1, NULL);
+        ui_post_evt(UI_EVT_NAV, UI_PAGE_MUSIC, NULL);
+        ui_post_evt(UI_EVT_TOAST, 0, "已连接");
+        ESP_LOGI(TAG, "airplay session begin");
+        break;
+
+    case INTENT_AIRPLAY_END:
+        s_music_playing = false;
+        ui_post_evt(UI_EVT_AIRPLAY, 0, NULL);
+        ui_post_evt(UI_EVT_MUSIC_PLAYING, 0, NULL);
+        ui_post_evt(UI_EVT_NAV, UI_PAGE_HOME, NULL);  // 会话结束回主页
+        ui_post_evt(UI_EVT_TOAST, 0, "已断开");
+        audio_out_set_hw_volume(s_volume);            // 硬件音量回到本机单一数据源
+        ESP_LOGI(TAG, "airplay session end");
+        break;
+
+    case INTENT_AIRPLAY_PLAYING:
+        s_music_playing = (it->payload != 0);
+        ui_post_evt(UI_EVT_MUSIC_PLAYING, s_music_playing, NULL);
+        break;
+
+    case INTENT_AIRPLAY_VOLUME:
+        /* 远端音量只改本机「音量单一数据源」与 UI：实际衰减由 AirPlay 侧软件增益完成，
+         * 这里再写 ES8311 会二次衰减（详见 README 的 AirPlay 章节）。 */
+        if (it->payload != s_volume) {
+            s_volume = it->payload;
+            if (s_volume < 0) s_volume = 0;
+            if (s_volume > 100) s_volume = 100;
+            ui_post_evt(UI_EVT_VOLUME, s_volume, NULL);
+        }
+        break;
+
+    case INTENT_AIRPLAY_META:
+        if (it->text[0]) {
+            ui_post_evt(UI_EVT_MUSIC_META, 0, it->text);
+        }
+        break;
+
+    case INTENT_AIRPLAY_PROGRESS:
+        /* 真实进度：位置/时长 → 音乐页进度条（每秒本地插值，事件到达即校正） */
+        ui_post_evt2(UI_EVT_MUSIC_PROGRESS, it->payload, it->payload2, NULL);
+        break;
+
+    /*---------------- 屏幕方向（姿态自动旋转） ----------------*/
+    case INTENT_ROTATE: {
+        int deg = it->payload;
+        if (deg != 0 && deg != 180) break;     // 90/270 不支持
+        esp_err_t err = bsp_display_set_rotation(deg);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "rotate %d failed: %s", deg, esp_err_to_name(err));
+        }
+        /* 不弹 Toast：转屏本身是自解释的；校准时另有「方向已校准」提示 */
+        break;
+    }
+
+    case INTENT_ORIENT_CALIBRATE: {
+        esp_err_t err = orientation_calibrate();
+        if (err == ESP_OK) {
+            ui_post_evt(UI_EVT_ORIENT_CALIBRATED, 1, NULL);
+            ui_post_evt(UI_EVT_TOAST, 0, "已校准");
+        } else {
+            ui_post_evt(UI_EVT_TOAST, 0, "校准失败");
+            ESP_LOGW(TAG, "orient calibrate failed: %s", esp_err_to_name(err));
+        }
+        break;
+    }
+
+    case INTENT_AUTO_ROTATE_SET:
+        orientation_set_auto(it->payload != 0);
+        ui_post_evt(UI_EVT_AUTO_ROTATE, it->payload != 0, NULL);
+        ui_post_evt(UI_EVT_TOAST, 0, it->payload ? "旋转开" : "旋转关");
+        break;
+
+    case INTENT_ROTATE_DEBUG_NEXT:
+        orientation_force_next();
+        break;
+
+    default:
+        break;
+    }
+}
+
+/*---------------- 入口 ----------------*/
+
+void app_main(void)
+{
+    /* 0. 总线队列先行（外设任务建起来后随时可投意图）；
+     *    音频仲裁层（互斥锁）也必须早于提示音任务，否则开机头几声提示音会被丢弃 */
+    intent_bus_init();
+    ESP_ERROR_CHECK(audio_out_init());
+    orientation_init();   /* 读 NVS 里的「自动旋转」开关（默认开） */
+
+    /* 1. 外设：I2C 总线 → IO 扩展 → IMU → 音频 codec（ES8311+ES7210） */
+    ESP_ERROR_CHECK(bsp_i2c_init());
+    pca9557_init();
+    dvp_pwdn(1);              // 摄像头断电省电（demo 不用）
+    qmi8658_init();
+    ESP_ERROR_CHECK(bsp_codec_init());
+
+    /* 2. 显示 + LVGL（esp_lvgl_port） */
+    bsp_lvgl_start();
+
+    /* 看板娘图片只解码一次：RGB565 缓冲放 PSRAM，不创建 LVGL 对象 */
+    ui_mascot_asset_init();
+
+    /* 3. UI（LVGL 单线程纪律：建控件在 lvgl_port_lock 内） */
+    if (lvgl_port_lock(0)) {
+        ui_fonts_init();          /* 18 号中文字库 → ui_font_cn()；失败自动退回全字库 */
+        ui_theme_init();
+        lv_obj_t *scr = lv_scr_act();
+        ui_status_bar_create(scr);
+        ui_pages_create(scr);
+        ui_alert_init();
+        ui_toast_init();
+        ui_page_settings_set_auto_rotate(orientation_get_auto());  // 开关初值与 NVS 一致
+        ui_page_settings_set_orient_calibrated(orientation_is_calibrated());
+        ui_intent_start_drain();          // ui_evt 由 LVGL 任务 drain
+        ESP_LOGI(TAG, "[mem] ui built: internal=%u B (largest %u B) PSRAM=%u B",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        lvgl_port_unlock();
+    }
+
+    /* 4. 提示音 / BOOT 键 / 手势 / 流程定时器 */
+    tone_gen_init();
+    boot_key_init();
+    gesture_start();
+    timers_init();
+
+    /* 5. Wi-Fi + SNTP（异步：连上才投 INTENT_NET_UP，不阻塞 UI 上线） */
+    ESP_LOGI(TAG, "[mem] before wifi: internal=%u B (largest %u B)",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    if (wifi_net_start() != ESP_OK) {
+        ESP_LOGE(TAG, "wifi_net_start failed, 离线运行");
+    }
+    ESP_LOGI(TAG, "[mem] wifi started: internal=%u B (largest %u B)",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+
+    /* 6. AirPlay 2 接收器（拿 BSP 的 I2S TX 句柄；服务等拿到 IP 后再起） */
+    airplay_init();
+
+#if CONFIG_HMI_ORIENT_SELFTEST
+    orientation_selftest_start();   /* 10s 后自动 0→180→0，验证旋转链路 */
+#endif
+
+#if CONFIG_HMI_AUDIO_SELFTEST
+    /* 开机自检：把 AirPlay 会话开始时的采样率切换顺序跑一遍并打印结果，
+     * 让"能不能出声"这件事在串口日志里就有确定答案。 */
+    audio_out_selftest();
+#endif
+
+    ESP_LOGI(TAG, "szpi_hmi_demo started");
+
+#if HMI_UI_STRESS
+    xTaskCreatePinnedToCore(ui_stress_task, "ui_stress", 4096, NULL, 2, NULL, HMI_UI_CORE);
+    ESP_LOGI(TAG, "UI stress test enabled (60 page switches)");
+#endif
+    /* 7. 意图路由主循环 */
+    intent_t it;
+    for (;;) {
+        if (intent_receive(&it, portMAX_DELAY)) {
+            intent_router(&it);
+        }
+    }
+}

@@ -1,0 +1,79 @@
+menu "AirPlay 2 接收器"
+
+    config AIRPLAY_DEVICE_NAME
+        string "设备名（iPhone 隔空播放列表里显示的名字）"
+        default "ESP32 音箱"
+        help
+            首次开机写入 NVS（settings 模块），之后以 NVS 里的值为准。
+
+    config AIRPLAY_FORCE_V1
+        bool "强制 AirPlay 1（RAOP）模式"
+        default n
+        help
+            默认走 AirPlay 2（HAP 配对 + bplist）。若某些旧设备/网络下发现
+            投送失败，可打开此开关退回 AirPlay 1。
+
+    config ENABLE_AIRPLAY_ARTWORK
+        bool "接收封面图（artwork）"
+        default y
+        help
+            打开后 mDNS 的 md 记录会带上 artwork 类型（0,1,2），发送端才会投封面。
+            封面字节存 PSRAM，收到完整图后经 AIRPLAY_EVT_ARTWORK 通知主工程解码。
+
+    config AIRPLAY_TIMING_THRESHOLD_MS
+        int "缓冲流时间戳容差（ms）"
+        range 50 2000
+        default 500
+
+    config AIRPLAY_RT_TIMING_THRESHOLD_MS
+        int "实时流时间戳容差（ms）"
+        range 20 2000
+        default 200
+
+    menu "I2S 引脚（与 BSP 保持一致，勿随意改）"
+        config I2S_SCK_IO
+            int "I2S MCLK GPIO"
+            default 38
+        config I2S_BCK_IO
+            int "I2S BCK GPIO"
+            default 14
+        config I2S_WS_IO
+            int "I2S WS/LRCK GPIO"
+            default 13
+        config I2S_DO_IO
+            int "I2S DOUT GPIO"
+            default 45
+        config I2S_GND_IO
+            int "I2S GND GPIO（-1 = 不用 GPIO 供电）"
+            default -1
+        config I2S_VCC_IO
+            int "I2S VCC GPIO（-1 = 不用 GPIO 供电）"
+            default -1
+    endmenu
+
+    config OUTPUT_SAMPLE_RATE_HZ
+        int
+        default 44100
+        help
+            AirPlay 原生 44.1kHz：本机不重采样，直接写 ES8311。
+
+    config RESAMPLER_TAPS
+        int
+        default 28
+
+    # 本工程不使用上游的 TAS57xx/TAS5825M/ES8311 驱动：
+    # ES8311 由 BSP 的 esp_codec_dev 负责，音量衰减在 AirPlay 侧软件完成。
+    config DAC_TAS57XX
+        bool
+        default n
+    config DAC_TAS58XX
+        bool
+        default n
+    config DAC_ES8311
+        bool
+        default n
+    config DAC_CONTROLS_VOLUME
+        bool
+        default n
+
+endmenu

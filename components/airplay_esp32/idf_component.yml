@@ -1,0 +1,6 @@
+dependencies:
+  espressif/mdns: "^1.11.1"          # AirPlay/RAOP 服务广播
+  espressif/libsodium: "^1.0.21"     # AirPlay 2 加密（HAP/AES/ChaCha）
+  espressif/esp_audio_codec: "^2.5.0" # ALAC / AAC 解码
+  idf:
+    version: ">=5.3"

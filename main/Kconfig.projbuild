@@ -1,0 +1,80 @@
+menu "家居智能管家 · 网络配置"
+
+    menu "Wi-Fi 连接"
+        config HMI_WIFI_SSID
+            string "Wi-Fi SSID（2.4GHz）"
+            default "chobits"
+            help
+                Station 模式下要连接的 AP 名称。可在 menuconfig 里改，
+                也可烧录后用 nvs 工具改（凭据由 ESP-IDF Wi-Fi 驱动持久化到 NVS）。
+
+        config HMI_WIFI_PASSWORD
+            string "Wi-Fi 密码"
+            default "chobytes"
+
+        config HMI_WIFI_RECONNECT_MIN_MS
+            int "断线重连初始退避（ms）"
+            range 200 60000
+            default 1000
+            help
+                断线后第一次重连等待时间，之后每次失败翻倍。
+
+        config HMI_WIFI_RECONNECT_MAX_MS
+            int "断线重连最大退避（ms）"
+            range 1000 300000
+            default 30000
+    endmenu
+
+    menu "SNTP 对时"
+        config HMI_SNTP_SERVER1
+            string "首选 NTP 服务器"
+            default "ntp.aliyun.com"
+
+        config HMI_SNTP_SERVER2
+            string "兜底 NTP 服务器"
+            default "pool.ntp.org"
+
+        config HMI_SNTP_TZ
+            string "时区（POSIX TZ）"
+            default "CST-8"
+            help
+                POSIX TZ 写法，符号与直觉相反：UTC+8 写 CST-8。
+    endmenu
+
+    config HMI_AUDIO_SELFTEST
+        bool "启动时自检 16k↔44.1k 音频切换"
+        default y
+        help
+            开机时按 AirPlay 会话开始的顺序执行一次
+            「关麦克风 → 切 44.1k → 切回 16k → 开麦克风」，
+            并在串口打印每一步的返回值。用来确认 ES8311/I2S 在 44.1k 下可用。
+            确认无误后可关闭（只影响开机时的诊断日志）。
+
+    menu "屏幕方向（姿态自动旋转）"
+        config HMI_ORIENT_OFFSET_DEG
+            int "未校准时的方向映射偏移（度，只填 90 的整数倍）"
+            range 0 270
+            default 90
+            help
+                本板 QMI8658A 的贴片方向不可假设：正常摆放实测 raw≈265°，
+                取 +90° 后正好落在 0° 档，所以默认 90。
+                更可靠的做法是用设置页「方向校准」（运行时写 NVS），这里的值只作为
+                **未校准前**的兜底。
+
+        config HMI_ORIENT_DEBUG_CYCLE
+            bool "调试：双击 BOOT 强制切换 0°/180°"
+            default n
+            help
+                打开后在非长按的情况下 400ms 内连按两次 BOOT，会强制在 0°/180°
+                之间切换，用来验证旋转渲染与触摸坐标同步（第一次点击仍会触发 PTT）。
+                验证完请关闭。
+
+        config HMI_ORIENT_SELFTEST
+            bool "开机自检：10s 后自动 0°→180°→0° 各切一次"
+            default n
+            help
+                无需动手即可验证旋转渲染/触摸同步链路：开机 10s 后切到 180°，
+                3s 后切回 0°，串口会打印每一步的结果。验证完请关闭。
+    endmenu
+
+endmenu

@@ -1,0 +1,601 @@
+#include "audio_output.h"
+#include "rtsp_server.h"
+
+#include "audio_resample.h"
+#include "airplay_esp32.h"
+#include "dac.h"
+#include "led.h"
+#include "settings.h"
+#include "driver/i2s_std.h"
+#include "driver/gpio.h"
+#include "esp_attr.h"
+#include "esp_check.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "audio_receiver.h"
+#include <inttypes.h>
+#include <stdlib.h>
+#ifdef CONFIG_DAC_TAS58XX
+#include "dac_tas58xx.h"
+#endif
+#ifdef CONFIG_DAC_TAS57XX
+#include "dac_tas57xx.h"
+#endif
+
+// SIDE NOTE; providing power from GPIO pins is capped ~20mA.
+#if CONFIG_I2S_GND_IO >= 0
+#define I2S_GND_PIN CONFIG_I2S_GND_IO
+#endif
+#if CONFIG_I2S_VCC_IO >= 0
+#define I2S_VCC_PIN CONFIG_I2S_VCC_IO
+#endif
+
+#define TAG           "audio_output"
+#define I2S_SCK_PIN   CONFIG_I2S_SCK_IO
+#define I2S_BCK_PIN   CONFIG_I2S_BCK_IO
+#define I2S_LRCK_PIN  CONFIG_I2S_WS_IO
+#define I2S_DOUT_PIN  CONFIG_I2S_DO_IO
+#define OUTPUT_RATE   CONFIG_OUTPUT_SAMPLE_RATE_HZ
+#define FRAME_SAMPLES 352
+
+// DMA ring-buffer configuration.  Total DMA latency (in samples) is
+//   I2S_DMA_DESC_NUM × I2S_DMA_FRAME_NUM
+// which at OUTPUT_RATE gives the hardware pipeline delay in µs.
+//
+// 【移植改动】I2S 通道不再由本文件创建：本板 ES8311 与 ES7210 共用 I2S1，
+// TX 句柄归 BSP 所有（避免同一端口出现第二个 TX channel），DMA 参数取 BSP 的
+// I2S_CHANNEL_DEFAULT_CONFIG 值（6 × 240），由 airplay_esp32.h 统一给出。
+#define I2S_DMA_DESC_NUM  AIRPLAY_I2S_DMA_DESC_NUM
+#define I2S_DMA_FRAME_NUM AIRPLAY_I2S_DMA_FRAME_NUM
+
+/* Max output frames after resampling one input frame */
+#define MAX_RESAMPLE_FRAMES \
+  ((size_t)((FRAME_SAMPLES + 2) * ((double)OUTPUT_RATE / 44100) + 16))
+
+#if CONFIG_FREERTOS_UNICORE
+#define PLAYBACK_CORE 0
+#else
+#define PLAYBACK_CORE 1
+#endif
+
+static i2s_chan_handle_t tx_handle;
+static volatile bool flush_requested = false;
+static volatile bool playback_running = false;
+static volatile bool playback_active = false;   /* 会话进行中才允许写 DMA */
+static SemaphoreHandle_t playback_wake = NULL;
+static TaskHandle_t playback_task_handle = NULL;
+static volatile int source_rate = 44100;
+static volatile bool resample_reinit_needed = false;
+static volatile audio_channel_mode_t channel_mode = AUDIO_CHANNEL_STEREO;
+
+/*---------------- 诊断计数器（每秒打印一次，定位"没声音"用） ----------------*/
+static void output_cursor_reset(void);
+static volatile uint32_t diag_frames_read;      /* 本秒从抖动缓冲读到的帧 */
+static volatile uint32_t diag_bytes_written;    /* 本秒写入 I2S 的字节 */
+static volatile uint32_t diag_zero_reads;       /* 本秒"缓冲空"次数 */
+static volatile uint32_t diag_write_errors;     /* 本秒 i2s_channel_write 失败次数 */
+static volatile uint32_t diag_last_err;         /* 最近一次写错误码 */
+static volatile uint32_t diag_total_frames;     /* 会话累计写入帧 */
+static volatile bool diag_first_write_logged;
+
+void audio_output_get_diag(audio_output_diag_t *out)
+{
+  if (!out) return;
+  out->frames_read = diag_frames_read;
+  out->bytes_written = diag_bytes_written;
+  out->zero_reads = diag_zero_reads;
+  out->write_errors = diag_write_errors;
+  out->last_err = diag_last_err;
+  out->total_frames = diag_total_frames;
+  out->active = playback_active;
+  out->underruns = audio_output_get_underruns();
+}
+
+void audio_output_set_active(bool active)
+{
+  playback_active = active;
+  if (active) {
+    diag_total_frames = 0;
+    diag_first_write_logged = false;
+    output_cursor_reset();
+    if (playback_wake) {
+      xSemaphoreGive(playback_wake);
+    }
+    ESP_LOGI(TAG, "playback ACTIVE (tx=%p)", (void *)tx_handle);
+  } else {
+    /* 会话结束：丢掉可能残留的 flush 请求，避免下一轮开局对已关的通道做 disable */
+    flush_requested = false;
+    ESP_LOGI(TAG, "playback IDLE");
+  }
+}
+
+bool audio_output_is_active(void)
+{
+  return playback_active;
+}
+
+/* Live output cursor.  output_submitted_frames advances after a successful
+ * i2s_channel_write(); output_sent_frames is advanced by the TX DMA
+ * completion ISR.  Their difference is the amount of audio queued ahead of
+ * the next write, i.e. the real pipeline delay.
+ *
+ * auto_clear keeps the DMA clocking descriptors even when the writer stalls,
+ * so sent can overtake submitted.  The excess is output time that was played
+ * as silence and can never be recovered; it is folded into
+ * output_lost_frames so that the queue depth stays non-negative and the
+ * cursor keeps a stable meaning across a starvation episode. */
+static uint64_t output_submitted_frames;
+static uint64_t output_sent_frames;
+static uint64_t output_lost_frames;
+static uint32_t output_underruns;
+
+static bool IRAM_ATTR audio_output_on_sent(i2s_chan_handle_t handle,
+                                           i2s_event_data_t *event,
+                                           void *user_ctx) {
+  (void)handle;
+  (void)user_ctx;
+  if (event && event->size > 0) {
+    __atomic_add_fetch(&output_sent_frames,
+                       (uint64_t)(event->size / (2U * sizeof(int16_t))),
+                       __ATOMIC_RELAXED);
+  }
+  return false;
+}
+
+static void output_cursor_reset(void) {
+  __atomic_store_n(&output_submitted_frames, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&output_sent_frames, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&output_lost_frames, 0, __ATOMIC_RELAXED);
+}
+
+/* Frames queued in the DMA ring ahead of the next write.  Called from the
+ * playback task only, which is also the sole writer of the submitted and
+ * lost counters, so the rebase below needs no lock. */
+static uint32_t output_queued_frames(void) {
+  uint64_t submitted =
+      __atomic_load_n(&output_submitted_frames, __ATOMIC_RELAXED);
+  uint64_t lost = __atomic_load_n(&output_lost_frames, __ATOMIC_RELAXED);
+  uint64_t sent = __atomic_load_n(&output_sent_frames, __ATOMIC_RELAXED);
+
+  if (sent > submitted + lost) {
+    /* The ring ran dry: rebase so queued reads 0 and remember how much
+     * output time went out as silence. */
+    __atomic_store_n(&output_lost_frames, sent - submitted, __ATOMIC_RELAXED);
+    output_underruns++;
+    return 0;
+  }
+
+  uint64_t queued = submitted + lost - sent;
+  const uint64_t ring = (uint64_t)I2S_DMA_DESC_NUM * I2S_DMA_FRAME_NUM;
+  return queued > ring ? (uint32_t)ring : (uint32_t)queued;
+}
+
+/* A bi-amp hybrid flow drives one output per crossover way, so there is no
+ * left and right to pick from downstream — the DSP's input mixer makes the
+ * selection instead, and the software downmix has to stand aside. */
+bool audio_output_channel_mode_in_dsp(void) {
+#ifdef CONFIG_DAC_TAS57XX
+  return dac_tas57xx_has_input_mix();
+#else
+  return false;
+#endif
+}
+
+static void push_channel_mode_to_dsp(audio_channel_mode_t mode) {
+#ifdef CONFIG_DAC_TAS57XX
+  dac_tas57xx_set_input_source(mode == AUDIO_CHANNEL_LEFT ? TAS57XX_INPUT_LEFT
+                               : mode == AUDIO_CHANNEL_RIGHT
+                                   ? TAS57XX_INPUT_RIGHT
+                                   : TAS57XX_INPUT_MIX);
+#else
+  (void)mode;
+#endif
+}
+
+static void apply_volume(int16_t *buf, size_t n) {
+#ifndef CONFIG_DAC_CONTROLS_VOLUME
+  // Ramp toward the target gain instead of applying volume changes
+  // instantly.  An abrupt gain step mid-waveform is a discontinuity scaled
+  // by the signal's current amplitude — the classic volume "zipper" click,
+  // audible on every step of the sender's volume slider.  Approach the
+  // target exponentially, stepping once per stereo frame (even indices) so
+  // both channels always carry the same gain; the /256 divisor gives a
+  // ~3 ms time constant and a worst-case per-frame gain step of ~0.4%,
+  // with a minimum step of 1 so the ramp always completes.
+  static int32_t cur_q15 = -1;
+  int32_t target = airplay_get_volume_q15();
+  if (cur_q15 < 0) {
+    cur_q15 = target; // first call: no audio has played yet, jump silently
+  }
+  for (size_t i = 0; i < n; i++) {
+    if ((i & 1) == 0 && cur_q15 != target) {
+      int32_t diff = target - cur_q15;
+      int32_t step = diff / 256;
+      if (step == 0) {
+        step = diff > 0 ? 1 : -1;
+      }
+      cur_q15 += step;
+    }
+    buf[i] = (int16_t)(((int32_t)buf[i] * cur_q15) >> 15);
+  }
+#endif
+}
+
+// Apply the selected channel mode to an interleaved stereo buffer (L,R,...).
+// LEFT/RIGHT route the chosen source channel to BOTH outputs so the selected
+// track is heard from both speakers; MONO plays the (L+R)/2 downmix on both
+// outputs; STEREO leaves the buffer untouched.
+static void apply_channel_mode(int16_t *buf, size_t frames) {
+  if (audio_output_channel_mode_in_dsp()) {
+    return;
+  }
+  audio_channel_mode_t mode = channel_mode;
+  if (mode == AUDIO_CHANNEL_STEREO) {
+    return;
+  }
+  if (mode == AUDIO_CHANNEL_MONO) {
+    for (size_t i = 0; i < frames; i++) {
+      int16_t m = (int16_t)(((int32_t)buf[i * 2] + buf[i * 2 + 1]) / 2);
+      buf[i * 2] = m;
+      buf[i * 2 + 1] = m;
+    }
+    return;
+  }
+  size_t src = (mode == AUDIO_CHANNEL_RIGHT) ? 1 : 0;
+  for (size_t i = 0; i < frames; i++) {
+    int16_t s = buf[i * 2 + src];
+    buf[i * 2] = s;
+    buf[i * 2 + 1] = s;
+  }
+}
+
+static void playback_task(void *arg) {
+  int16_t *pcm = malloc((size_t)(FRAME_SAMPLES + 1) * 2 * sizeof(int16_t));
+  int16_t *silence = calloc((size_t)FRAME_SAMPLES * 2, sizeof(int16_t));
+  int16_t *resample_buf = malloc(MAX_RESAMPLE_FRAMES * 2 * sizeof(int16_t));
+  if (!pcm || !silence || !resample_buf) {
+    ESP_LOGE(TAG, "Failed to allocate buffers");
+    free(pcm);
+    free(silence);
+    playback_task_handle = NULL;
+    free(resample_buf);
+    vTaskDelete(NULL);
+    return;
+  }
+
+  size_t written;
+  int64_t stat_sec = esp_timer_get_time();
+  uint32_t sec_frames = 0, sec_bytes = 0, sec_zero = 0, sec_err = 0;
+
+  while (playback_running) {
+    if (!playback_active) {
+      /* 空闲期不写 DMA：否则静音会与提示音抢同一个 TX ring。
+       * 会话开始时 audio_output_set_active(true) 会给信号量唤醒。 */
+      if (playback_wake) {
+        xSemaphoreTake(playback_wake, pdMS_TO_TICKS(200));
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(50));
+      }
+      stat_sec = esp_timer_get_time();
+      sec_frames = sec_bytes = sec_zero = sec_err = 0;
+      continue;
+    }
+
+    if (resample_reinit_needed) {
+      resample_reinit_needed = false;
+      audio_resample_init((uint32_t)source_rate, OUTPUT_RATE, 2);
+    }
+    if (flush_requested) {
+      flush_requested = false;
+      audio_resample_reset();
+      output_cursor_reset();
+      /* 只有通道确实处于 enabled 时才做 disable→enable 清 DMA：
+       * 会话切换时 BSP 刚关过 codec，通道可能已经 disabled，
+       * 无条件 disable 会刷 "i2s_channel_disable: the channel has not been enabled yet"。 */
+      if (i2s_channel_disable(tx_handle) == ESP_OK) {
+        i2s_channel_enable(tx_handle);
+      }
+    }
+    size_t samples = audio_receiver_read(pcm, FRAME_SAMPLES + 1);
+    if (samples > 0) {
+      int16_t *play_buf = pcm;
+      size_t play_samples = samples;
+      if (audio_resample_is_active()) {
+        play_samples = audio_resample_process(pcm, samples, resample_buf,
+                                              MAX_RESAMPLE_FRAMES);
+        play_buf = resample_buf;
+      }
+      apply_volume(play_buf, play_samples * 2);
+      apply_channel_mode(play_buf, play_samples);
+      led_audio_feed(play_buf, play_samples);
+      esp_err_t werr = i2s_channel_write(tx_handle, play_buf,
+                                         play_samples * 2 * sizeof(int16_t),
+                                         &written, portMAX_DELAY);
+      if (werr == ESP_OK) {
+        __atomic_add_fetch(&output_submitted_frames,
+                           (uint64_t)(written / (2U * sizeof(int16_t))),
+                           __ATOMIC_RELAXED);
+        diag_total_frames += (uint32_t)play_samples;
+        sec_frames += (uint32_t)play_samples;
+        sec_bytes += (uint32_t)written;
+        if (!diag_first_write_logged) {
+          diag_first_write_logged = true;
+          ESP_LOGI(TAG, "first PCM write: %u frames (%u bytes), tx=%p",
+                   (unsigned)play_samples, (unsigned)written, (void *)tx_handle);
+        }
+      } else {
+        sec_err++;
+        diag_write_errors++;
+        diag_last_err = (uint32_t)werr;
+        if (sec_err <= 3) {
+          ESP_LOGE(TAG, "i2s write failed: %s (%d), samples=%u",
+                   esp_err_to_name(werr), werr, (unsigned)play_samples);
+        }
+      }
+      taskYIELD();
+    } else {
+      sec_zero++;
+      diag_zero_reads++;
+      // Receiver underflow — output a frame of silence.  Block on the DMA
+      // write (portMAX_DELAY) so the write itself paces the loop, instead of a
+      // short timeout plus vTaskDelay(1) which produced jittery silence.
+      led_audio_feed(silence, FRAME_SAMPLES);
+      if (i2s_channel_write(tx_handle, silence,
+                            (size_t)FRAME_SAMPLES * 2 * sizeof(int16_t),
+                            &written, portMAX_DELAY) == ESP_OK) {
+        __atomic_add_fetch(&output_submitted_frames,
+                           (uint64_t)(written / (2U * sizeof(int16_t))),
+                           __ATOMIC_RELAXED);
+      }
+    }
+
+    /* 每秒一行诊断：这一行能直接区分「没数据」「写失败」「写成功但没声」 */
+    int64_t now = esp_timer_get_time();
+    if (now - stat_sec >= 1000000) {
+      audio_stats_t st = {0};
+      audio_receiver_get_stats(&st);
+      ESP_LOGI(TAG,
+               "play1s: frames=%u bytes=%u zero=%u werr=%u(0x%x) und=%u | "
+               "rx=%u dec=%u drop=%u decerr=%u | buffered=%d",
+               (unsigned)sec_frames, (unsigned)sec_bytes, (unsigned)sec_zero,
+               (unsigned)sec_err, (unsigned)diag_last_err,
+               (unsigned)audio_output_get_underruns(), (unsigned)st.packets_received,
+               (unsigned)st.packets_decoded, (unsigned)st.packets_dropped,
+               (unsigned)st.decrypt_errors,
+               (int)audio_receiver_get_buffer_frames());
+      stat_sec = now;
+      sec_frames = sec_bytes = sec_zero = sec_err = 0;
+    }
+  }
+
+  free(pcm);
+  free(silence);
+  playback_task_handle = NULL;
+  vTaskDelete(NULL);
+}
+
+esp_err_t audio_output_init(void) {
+  uint8_t saved_mode;
+  if (settings_get_channel_mode(&saved_mode) == ESP_OK &&
+      saved_mode <= AUDIO_CHANNEL_MONO) {
+    channel_mode = (audio_channel_mode_t)saved_mode;
+    ESP_LOGI(TAG, "Loaded channel mode: %d", saved_mode);
+  }
+
+  if (channel_mode != AUDIO_CHANNEL_STEREO &&
+      audio_output_channel_mode_locked()) {
+    ESP_LOGI(TAG, "Dual DAC output: ignoring saved channel mode");
+    // Not persisted: the preference is only meaningless while two amps are
+    // fitted, so keep it for if the board is ever reconfigured.
+    channel_mode = AUDIO_CHANNEL_STEREO;
+  }
+  push_channel_mode_to_dsp(channel_mode);
+
+  /* 【移植改动】不再自建 I2S 通道，改为借用 BSP 的 I2S1 TX 句柄。
+   * 采样率/位宽由 main 的 audio_out_airplay_begin() 在会话开始时统一切到
+   * 44.1kHz/16bit/立体声（含 ES8311 重配），因此这里不碰时钟。 */
+  tx_handle = (i2s_chan_handle_t)airplay_get_i2s_tx_handle();
+  ESP_RETURN_ON_FALSE(tx_handle != NULL, ESP_ERR_INVALID_STATE, TAG,
+                      "shared I2S TX handle not provided by BSP");
+
+  // TX completion callback drives the live output cursor used by the timing
+  // engine (see audio_output_get_pipeline_us).
+  const i2s_event_callbacks_t callbacks = {
+      .on_recv = NULL,
+      .on_recv_q_ovf = NULL,
+      .on_sent = audio_output_on_sent,
+      .on_send_q_ovf = NULL,
+  };
+  /* ESP-IDF 要求事件回调必须在 i2s_channel_enable() 之前注册；
+   * BSP 初始化时已 enable 共享通道，这里先 disable→注册→再 enable 恢复。 */
+  i2s_channel_disable(tx_handle);
+  ESP_RETURN_ON_ERROR(
+      i2s_channel_register_event_callback(tx_handle, &callbacks, NULL), TAG,
+      "event callback registration failed");
+  i2s_channel_enable(tx_handle);
+  output_cursor_reset();
+
+  ESP_LOGI(TAG, "borrowed BSP I2S TX: Rate=%u, DMA_Desc=%d, DMA_Frame=%d",
+           (unsigned int)OUTPUT_RATE, I2S_DMA_DESC_NUM, I2S_DMA_FRAME_NUM);
+
+  dac_on_i2s_started();
+
+  audio_resample_init(44100, OUTPUT_RATE, 2);
+
+  return ESP_OK;
+}
+
+void audio_output_start(void) {
+  if (playback_task_handle != NULL) {
+    return; // already running
+  }
+  playback_running = true;
+  // The DMA has been free-running (A2DP, or plain silence) since the last
+  // AirPlay session, so the cursor carries an arbitrary submitted/sent skew.
+  // Start the new session from a clean slate.
+  output_cursor_reset();
+  /* 播放任务常驻（服务启动即创建），靠 playback_active 门控是否写 DMA：
+   * 空闲期不写静音，把 TX 让给本机提示音；会话开始立刻开写。 */
+  playback_active = false;
+  if (playback_wake == NULL) {
+    playback_wake = xSemaphoreCreateBinary();
+  }
+  xTaskCreatePinnedToCore(playback_task, "audio_play", 4096, NULL,
+                          AUDIO_PLAYBACK_TASK_PRIORITY, &playback_task_handle,
+                          PLAYBACK_CORE);
+  ESP_LOGI(TAG, "audio_play: core=%d prio=%d (must outrank every audio source)",
+           PLAYBACK_CORE, AUDIO_PLAYBACK_TASK_PRIORITY);
+  ESP_LOGI(TAG, "playback task created (idle until session begins)");
+}
+
+void audio_output_stop(void) {
+  if (playback_task_handle == NULL) {
+    return;
+  }
+  playback_active = false;
+  playback_running = false;
+  if (playback_wake) {
+    xSemaphoreGive(playback_wake);
+  }
+  // Wait for task to exit cleanly
+  int timeout = 40;
+  while (playback_task_handle != NULL && timeout-- > 0) {
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  if (playback_task_handle != NULL) {
+    ESP_LOGW(TAG, "Playback task did not exit within timeout");
+  } else {
+    ESP_LOGI(TAG, "Playback task stopped");
+  }
+}
+
+esp_err_t audio_output_write(const void *data, size_t bytes, TickType_t wait) {
+  size_t written = 0;
+  return i2s_channel_write(tx_handle, data, bytes, &written, wait);
+}
+
+void audio_output_set_sample_rate(uint32_t rate) {
+  // Only safe to call when no writer task is actively using I2S
+  // (AirPlay playback task must be stopped, BT calls this before
+  // the I2S writer task starts consuming data)
+  ESP_LOGI(TAG, "Setting sample rate to %" PRIu32 " Hz", rate);
+  i2s_channel_disable(tx_handle);
+  i2s_std_clk_config_t clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(rate);
+  i2s_channel_reconfig_std_clock(tx_handle, &clk_cfg);
+  output_cursor_reset();
+  i2s_channel_enable(tx_handle);
+  dac_on_i2s_started();
+}
+
+void audio_output_flush(void) {
+  flush_requested = true;
+}
+
+void audio_output_set_source_rate(int rate) {
+  if (rate > 0 && rate != source_rate) {
+    source_rate = rate;
+    resample_reinit_needed = true;
+  }
+}
+
+uint32_t audio_output_get_hardware_latency_us(void) {
+  // Delay between i2s_channel_write() accepting a sample and that sample
+  // leaving the DAC.  This is the DMA ring occupancy AHEAD of the newly
+  // written data, which is NOT the full ring: i2s_channel_write() blocks
+  // only until space frees, so the writer refills as soon as a descriptor
+  // completes and steady-state occupancy oscillates between
+  // (DESC_NUM - 1) and DESC_NUM descriptors.
+  //
+  // Using the full ring (DESC_NUM) overstates the delay by half a
+  // descriptor on average — 2.9 ms at 44.1 kHz with the config below — and
+  // that bias lands directly in compute_early_us(), pushing every frame
+  // toward the "late" side of the threshold.  Model the midpoint instead:
+  //   (DESC_NUM - 0.5) x FRAME_NUM == (2*DESC_NUM - 1) x FRAME_NUM / 2
+  // The residual +/-2.9 ms swing is real jitter that the drift servo in
+  // audio_timing.c absorbs; only the constant bias is removed here.
+  return (uint32_t)((((uint64_t)(2 * I2S_DMA_DESC_NUM - 1) * I2S_DMA_FRAME_NUM *
+                      1000000ULL) /
+                     2) /
+                    OUTPUT_RATE);
+}
+
+bool audio_output_get_pipeline_us(int64_t *now_us, uint32_t *pipeline_us) {
+  // Sample the queue depth first, then the clock: any DMA completion that
+  // lands between the two makes the reported depth slightly stale in the
+  // conservative direction (we believe the pipeline is fuller, i.e. that the
+  // next sample plays later, than it really is).  The error is bounded by
+  // one descriptor period and is absorbed by the position servo.
+  uint32_t queued = output_queued_frames();
+  if (now_us) {
+    *now_us = esp_timer_get_time();
+  }
+  if (pipeline_us) {
+    *pipeline_us = (uint32_t)(((uint64_t)queued * 1000000ULL) / OUTPUT_RATE);
+  }
+  return true;
+}
+
+uint32_t audio_output_get_underruns(void) {
+  return __atomic_load_n(&output_underruns, __ATOMIC_RELAXED);
+}
+
+/* With two amplifiers the DAC configuration already fixes the routing, so a
+ * channel selection on top of that would only mute a speaker. */
+bool audio_output_channel_mode_locked(void) {
+#ifdef CONFIG_DAC_TAS58XX
+  if (dac_tas58xx_get_device_count() > 1) {
+    return true;
+  }
+#endif
+#ifdef CONFIG_DAC_TAS57XX
+  if (dac_tas57xx_get_device_count() > 1) {
+    return true;
+  }
+#endif
+  return false;
+}
+
+audio_channel_mode_t audio_output_cycle_channel_mode(void) {
+  if (audio_output_channel_mode_locked()) {
+    return channel_mode;
+  }
+  audio_channel_mode_t next;
+  switch (channel_mode) {
+  case AUDIO_CHANNEL_STEREO:
+    next = AUDIO_CHANNEL_LEFT;
+    break;
+  case AUDIO_CHANNEL_LEFT:
+    next = AUDIO_CHANNEL_RIGHT;
+    break;
+  case AUDIO_CHANNEL_RIGHT:
+    next = AUDIO_CHANNEL_MONO;
+    break;
+  default:
+    next = AUDIO_CHANNEL_STEREO;
+    break;
+  }
+  audio_output_set_channel_mode(next);
+  return next;
+}
+
+void audio_output_set_channel_mode(audio_channel_mode_t mode) {
+  if (audio_output_channel_mode_locked()) {
+    return;
+  }
+  if (mode > AUDIO_CHANNEL_MONO) {
+    mode = AUDIO_CHANNEL_STEREO;
+  }
+  channel_mode = mode;
+  settings_set_channel_mode((uint8_t)mode);
+  push_channel_mode_to_dsp(mode);
+  ESP_LOGI(TAG, "Channel mode: %s",
+           mode == AUDIO_CHANNEL_LEFT    ? "LEFT only"
+           : mode == AUDIO_CHANNEL_RIGHT ? "RIGHT only"
+           : mode == AUDIO_CHANNEL_MONO  ? "MONO (L+R)"
+                                         : "STEREO");
+}
+
+audio_channel_mode_t audio_output_get_channel_mode(void) {
+  return channel_mode;
+}

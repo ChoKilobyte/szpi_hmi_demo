@@ -1,0 +1,73 @@
+# szpi_hmi_demo 最小配置（ESP-IDF v6.0.1 验证）
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+
+# N16R8：8MB Octal PSRAM @80MHz，CPU 240MHz
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+
+# LVGL：16bit 色深字节交换 + 自定义内存 + Montserrat 数字字体 + 大字体支持（中文字库用到扩展区）
+CONFIG_LV_COLOR_16_SWAP=y
+CONFIG_LV_MEM_CUSTOM=y
+CONFIG_LV_FONT_MONTSERRAT_20=y
+CONFIG_LV_FONT_MONTSERRAT_24=y
+CONFIG_LV_FONT_MONTSERRAT_32=y
+# 主页大时钟（参考项目锁屏 48 号）
+CONFIG_LV_FONT_MONTSERRAT_48=y
+CONFIG_LV_FONT_FMT_TXT_LARGE=y
+
+# 滑页跟手：触摸 15ms 一读（默认 30ms 会把拖拽延迟翻倍），刷新 20ms 一帧。
+# 12 行双缓冲下 SPI 整页重绘本身约 15ms，20ms 是「不把 Core0 压满」的折中。
+CONFIG_LV_DISP_DEF_REFR_PERIOD=20
+CONFIG_LV_INDEV_DEF_READ_PERIOD=15
+
+# 中文路径兼容：v6 默认 picolibc 会生成含工程路径的 -specs flag，
+# 经 toolchain_flags.cmake 写响应文件时非 ASCII 字符被破坏 → 换用 newlib 规避
+CONFIG_LIBC_NEWLIB=y
+
+# 日志：默认 INFO，但把编译上限放到 DEBUG，便于用 esp_log_level_set()
+# 单独打开某个模块的 DEBUG（如 orient 的姿态校准日志）
+CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
+CONFIG_LOG_MAXIMUM_LEVEL=4
+
+# 网络：Wi-Fi station + SNTP（首选/兜底两台服务器，需把 SNTP 服务器槽位调到 2）
+CONFIG_ESP_WIFI_ENABLED=y
+CONFIG_LWIP_SNTP_MAX_SERVERS=2
+CONFIG_LWIP_SNTP_UPDATE_DELAY=3600000
+
+# AirPlay 2 接收器（components/airplay_esp32）需要的系统配置
+# 来自上游 airplay-esp32 的 config/sdkconfig.defaults，理由见 README「网络与 AirPlay」
+# 注意：int 型配置项后面不能跟行内注释，Kconfig 会把注释当成取值 → 注释单独一行
+# RTSP + 音频 UDP + mDNS + DACP 同时占用
+CONFIG_LWIP_MAX_SOCKETS=16
+# 缓冲流靠 socket 收缓冲做背压
+CONFIG_LWIP_SO_RCVBUF=y
+# 实时流（UDP）突发时不丢包
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=64
+# RSA MPI 允许落到 PSRAM（内部 DRAM 紧张）
+CONFIG_MBEDTLS_DEFAULT_MEM_ALLOC=y
+# 只有 <4KB 的分配留在内部 RAM
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+# Wi-Fi/LWIP 缓冲优先放 PSRAM：内部 RAM 要留给 LVGL 画缓冲（DMA）与 AirPlay 接收任务
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+
+# mDNS（AirPlay 设备广播）任务与分配也放 PSRAM：内部 RAM 只有 ~14KB 余量时，
+# 这 6KB 直接决定会话期 audio_recv（12KB 栈）能不能建起来
+CONFIG_MDNS_TASK_CREATE_FROM_SPIRAM=y
+CONFIG_MDNS_MEMORY_ALLOC_SPIRAM=y
+
+# Wi-Fi 收发缓冲数量适度收敛（默认 10/32/32 对本 demo 偏大）
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
+
+# libsodium：关掉 mbedTLS SHA 包装层（上游要求——ESP32 硬件 SHA 加速与
+# libsodium 的 SHA 状态机用法不兼容，混用会导致 AirPlay 2 加密校验出错）
+CONFIG_LIBSODIUM_USE_MBEDTLS_SHA=n
