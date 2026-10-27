@@ -31,6 +31,9 @@ static int s_bands[4];
 static int s_track_idx;
 static int s_volume = 70;
 static int s_voice_panel_y = 240;
+static bool s_display_off;
+static lv_timer_t *s_voice_timer;
+static lv_timer_t *s_spectrum_timer;
 
 static const uint32_t s_demo_palettes[5][3] = {
     {0x49352B, 0x101114, 0xE8A47C}, {0x263B4C, 0x101114, 0x7EC8FF},
@@ -170,6 +173,34 @@ static void background_to_palette(const uint32_t palette[3])
     lv_anim_start(&a);
 }
 
+static bool music_page_visible(void)
+{
+    if (s_display_off || s_page == NULL) return false;
+    const lv_obj_t *obj = s_page;
+    while (obj) {
+        if (lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN)) return false;
+        obj = lv_obj_get_parent(obj);
+    }
+
+    lv_area_t coords;
+    lv_obj_get_coords(s_page, &coords);
+    if (coords.x2 < 0 || coords.y2 < 0 || coords.x1 >= 320 || coords.y1 >= 240) {
+        return false;
+    }
+
+    /* 屏保和告警是全屏覆盖层，被遮住时只保留最新的 PCM 数据。 */
+    lv_obj_t *top = lv_layer_top();
+    for (int i = (int)lv_obj_get_child_cnt(top) - 1; i >= 0; i--) {
+        lv_obj_t *overlay = lv_obj_get_child(top, i);
+        if (lv_obj_has_flag(overlay, LV_OBJ_FLAG_HIDDEN)) continue;
+        lv_obj_get_coords(overlay, &coords);
+        if (coords.x1 <= 0 && coords.y1 <= 0 && coords.x2 >= 319 && coords.y2 >= 239) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void spectrum_refresh(void)
 {
     static const int band_for_segment[SPECTRUM_COUNT] = { 0, 1, 2, 3, 3, 2, 1 };
@@ -179,7 +210,7 @@ static void spectrum_refresh(void)
     for (int i = 0; i < SPECTRUM_COUNT; i++) {
         int level = pcm_active ? s_bands[band_for_segment[i]] : 0;
         lv_obj_set_style_line_width(s_segments[i], 2 + level / 25, 0);
-        lv_obj_set_style_line_opa(s_segments[i], 60 + level * 2, 0);
+        lv_obj_set_style_line_opa(s_segments[i], 60 + level * 195 / 100, 0);
         lv_obj_set_style_line_color(s_segments[i], lv_color_hex(accent), 0);
         int h;
         if (pcm_active) {
@@ -191,7 +222,7 @@ static void spectrum_refresh(void)
         }
         lv_obj_set_height(s_bars[i], h);
         lv_obj_set_y(s_bars[i], 176 - h);
-        lv_obj_set_style_bg_opa(s_bars[i], pcm_active ? 170 + level : 210, 0);
+        lv_obj_set_style_bg_opa(s_bars[i], pcm_active ? 170 + level * 85 / 100 : 210, 0);
     }
 }
 
@@ -199,9 +230,7 @@ static void spectrum_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
     if (s_art) return;
-    lv_area_t coords;
-    lv_obj_get_coords(s_page, &coords);
-    if (coords.y2 < 0 || coords.y1 >= 240) return;
+    if (!music_page_visible()) return;
     spectrum_refresh();
 }
 
@@ -355,6 +384,7 @@ void ui_page_music_set_pcm(int packed_bands, int output_rms)
 {
     for (int i = 0; i < 4; i++) s_bands[i] = (packed_bands >> (i * 8)) & 0xFF;
     s_output_rms = clamp100(output_rms);
+    if (!music_page_visible()) return;
     spectrum_refresh();
     /* bass 只给封面 0–3% 呼吸；语音让位时由 80% 动画独占缩放。 */
     if (s_state == UI_STATE_IDLE && s_art && s_playing) {
@@ -365,12 +395,28 @@ void ui_page_music_set_pcm(int packed_bands, int output_rms)
 static void voice_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
+    if (!music_page_visible()) return;
     int level = s_state == UI_STATE_SPEAKING ? s_output_rms : s_mic_rms;
     for (int i = 0; i < SPECTRUM_COUNT; i++) {
         int h = 4 + level * (45 + (i * 17 + level) % 55) / 100 * 28 / 100;
         if (s_state == UI_STATE_THINKING) h = 5 + (i % 3) * 4;
         lv_obj_set_height(s_voice_bars[i], h);
         lv_obj_set_y(s_voice_bars[i], 36 - h);
+    }
+}
+
+void ui_page_music_set_display_off(bool off)
+{
+    if (s_display_off == off) return;
+    s_display_off = off;
+    if (s_voice_timer == NULL || s_spectrum_timer == NULL) return;
+    if (off) {
+        lv_timer_pause(s_voice_timer);
+        lv_timer_pause(s_spectrum_timer);
+    } else {
+        lv_timer_resume(s_voice_timer);
+        lv_timer_resume(s_spectrum_timer);
+        if (music_page_visible()) spectrum_refresh();
     }
 }
 
@@ -495,15 +541,19 @@ void ui_page_music_create(lv_obj_t *parent)
         lv_obj_clear_flag(s_voice_bars[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     }
     lv_obj_add_flag(s_voice_panel, LV_OBJ_FLAG_HIDDEN);
-    lv_timer_create(voice_timer_cb, 60, NULL);
-    lv_timer_create(spectrum_timer_cb, SPECTRUM_IDLE_MS, NULL);
+    s_voice_timer = lv_timer_create(voice_timer_cb, 60, NULL);
+    s_spectrum_timer = lv_timer_create(spectrum_timer_cb, SPECTRUM_IDLE_MS, NULL);
+    if (s_display_off) {
+        lv_timer_pause(s_voice_timer);
+        lv_timer_pause(s_spectrum_timer);
+    }
 }
 
 void ui_page_music_set_playing(bool playing)
 {
     s_playing = playing;
     if (s_play_icon) lv_label_set_text(s_play_icon, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
-    spectrum_refresh();
+    if (music_page_visible()) spectrum_refresh();
 }
 
 void ui_page_music_next_track(void)

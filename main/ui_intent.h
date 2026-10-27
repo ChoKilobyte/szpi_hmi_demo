@@ -110,6 +110,7 @@ typedef enum {
     UI_EVT_EMOTION,      // text = emotion；单列覆盖队列，新事件替换旧事件
     UI_EVT_SUBTITLE,     // text = 一行短句（字幕开关默认关闭）
     UI_EVT_ACTIVITY,     // 唤醒/拿起等活动：退出屏保并重置 30s 计时
+    UI_EVT_DISPLAY_OFF,  // arg1 = 1 熄屏 / 0 恢复：同步门控 GIF、脸部和频谱定时器
 } ui_evt_type_t;
 
 typedef struct {

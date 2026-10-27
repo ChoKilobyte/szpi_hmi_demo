@@ -217,6 +217,10 @@ static void ui_evt_dispatch(const ui_evt_t *e)
     case UI_EVT_ACTIVITY:
         ui_screensaver_activity();
         break;
+    case UI_EVT_DISPLAY_OFF:
+        ui_face_set_display_off(e->arg1 != 0);
+        ui_page_music_set_display_off(e->arg1 != 0);
+        break;
     case UI_EVT_AUTO_ROTATE:
     case UI_EVT_ORIENT_CALIBRATED:
     default:

@@ -679,6 +679,7 @@ static void intent_router(const intent_t *it)
         tone_stop();
         pa_en(0);
         bsp_display_backlight_off();
+        ui_post_evt(UI_EVT_DISPLAY_OFF, 1, NULL);
         ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);       // LVGL 任务内隐藏屏保并重置计时
         ui_post_evt(UI_EVT_TOAST, 0, "已静音");
         ESP_LOGI(TAG, "flip down: mute+screen off");
@@ -690,6 +691,7 @@ static void intent_router(const intent_t *it)
         s_flip_muted = false;
         s_screensaver = false;
         bsp_display_brightness_set(s_brightness);
+        ui_post_evt(UI_EVT_DISPLAY_OFF, 0, NULL);
         ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);
         tone_set_muted(false);
         if (audio_out_airplay_active()) pa_en(1);
@@ -753,6 +755,7 @@ static void intent_router(const intent_t *it)
         if (s_flip_muted) tone_set_muted(false);
         s_flip_muted = false;
         bsp_display_brightness_set(s_brightness);
+        ui_post_evt(UI_EVT_DISPLAY_OFF, 0, NULL);
         ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);
         mic_rms_stop();
         esp_timer_stop(s_listen_timer);

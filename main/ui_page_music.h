@@ -31,6 +31,7 @@ void ui_page_music_set_state(ui_state_t state);
 void ui_page_music_set_rms(int rms);
 void ui_page_music_set_output_rms(int rms);
 void ui_page_music_set_pcm(int packed_bands, int output_rms);
+void ui_page_music_set_display_off(bool off);
 
 #ifdef __cplusplus
 }

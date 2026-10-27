@@ -15,6 +15,7 @@ typedef enum {
 typedef struct {
     lv_obj_t *obj;
     icon_part_type_t type;
+    lv_point_t pts[2];
 } icon_part_t;
 
 static lv_obj_t *s_card[DEV_COUNT];
@@ -100,14 +101,16 @@ static lv_obj_t *icon_rect(int id, int x, int y, int w, int h, int radius, bool 
 
 static void icon_line(int id, int x1, int y1, int x2, int y2, int width)
 {
+    int count = s_icon_part_count[id];
+    if (count >= ICON_PART_MAX) return;
     int x = x1 < x2 ? x1 : x2;
     int y = y1 < y2 ? y1 : y2;
-    lv_point_t points[2] = {
-        {x1 - x + width, y1 - y + width},
-        {x2 - x + width, y2 - y + width},
-    };
+    icon_part_t *part = &s_icon_part[id][count];
+    part->pts[0] = (lv_point_t){x1 - x + width, y1 - y + width};
+    part->pts[1] = (lv_point_t){x2 - x + width, y2 - y + width};
+    /* lv_line 只保存指针，点数组必须随图标部件持久存活。 */
     lv_obj_t *line = lv_line_create(s_icon[id]);
-    lv_line_set_points(line, points, 2);
+    lv_line_set_points(line, part->pts, 2);
     lv_obj_set_size(line, (x1 > x2 ? x1 - x2 : x2 - x1) + width * 2 + 1,
                     (y1 > y2 ? y1 - y2 : y2 - y1) + width * 2 + 1);
     lv_obj_set_pos(line, x - width, y - width);
@@ -121,7 +124,7 @@ static void icon_bulb(int id)
     icon_rect(id, 17, 5, 22, 24, LV_RADIUS_CIRCLE, true);
     icon_rect(id, 23, 29, 10, 10, 3, false);
     icon_rect(id, 21, 40, 14, 3, 2, false);
-    icon_line(id, 28, 0, 28, 3, 2);
+    icon_line(id, 28, 2, 28, 5, 2);
     icon_line(id, 8, 9, 12, 12, 2);
     icon_line(id, 44, 12, 48, 9, 2);
     icon_line(id, 7, 24, 12, 24, 2);

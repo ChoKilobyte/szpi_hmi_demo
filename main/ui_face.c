@@ -10,7 +10,8 @@
 #define FACE_ANIM_MS       250
 #define FACE_RING_MARGIN   8
 #define FACE_TIMER_MS      60       /* 状态弧/思考轨道限制到约 17fps */
-#define FACE_GIF_TIMER_MS  100      /* 大脸最多 10fps，避免 GIF 独占 UI 任务 */
+
+/* GIF 保留素材原生 40ms/25fps 节奏；用页面、覆盖层和熄屏暂停控制 CPU 开销。 */
 
 /* EMBED_FILES 生成的 Flash 只读符号，GIF 压缩数据不复制到 RAM。 */
 extern const uint8_t idle_neutral_gif_start[] asm("_binary_idle_neutral_gif_start");
@@ -72,7 +73,7 @@ static const face_params_t s_emotions[] = {
     [UI_FACE_CONFUSED]  = { 13, 18, 38,  3, 21,  4, 66, MOUTH_LINE,   70, -18 },
 };
 
-typedef struct {
+typedef struct face_ctx {
     lv_obj_t *root;
     lv_obj_t *body;
     lv_obj_t *tail[2];
@@ -86,6 +87,8 @@ typedef struct {
     lv_obj_t *ring;
     lv_obj_t *orbit[3];
     lv_timer_t *timer;
+    const lv_img_dsc_t *active_src;
+    struct face_ctx *next;
     int size;
     face_params_t cur;
     face_params_t from;
@@ -112,6 +115,11 @@ typedef struct {
 } face_ctx_t;
 
 static lv_obj_t *s_status_face = NULL;
+static face_ctx_t *s_faces = NULL;
+static bool s_display_off = false;
+
+static bool face_gif_visible(const face_ctx_t *ctx);
+static void face_gif_sync(face_ctx_t *ctx);
 
 static int pct(int size, int value)
 {
@@ -127,11 +135,54 @@ static const lv_img_dsc_t *face_gif_source(const face_ctx_t *ctx)
 
 static void face_gif_apply(face_ctx_t *ctx)
 {
-    /* set_src 会关闭旧解码器并立即渲染新 GIF 首帧，无需额外重绘。 */
-    lv_gif_set_src(ctx->gif, face_gif_source(ctx));
-    lv_timer_set_period(((lv_gif_t *)ctx->gif)->timer,
-                        ctx->size >= 100 ? FACE_GIF_TIMER_MS : 60);
-    ctx->gif_active = true;
+    const lv_img_dsc_t *src = face_gif_source(ctx);
+    lv_gif_t *gif = (lv_gif_t *)ctx->gif;
+    if (ctx->active_src == src && gif->gif) {
+        face_gif_sync(ctx);
+        return;
+    }
+
+    /* 先打开并解出新首帧，再替换旧解码器；任何失败都保留旧图。 */
+    gd_GIF *new_gif = gd_open_gif_data(src->data);
+    if (new_gif == NULL) {
+        face_gif_sync(ctx);
+        return;
+    }
+    if (gd_get_frame(new_gif) != 1) {
+        gd_close_gif(new_gif);
+        face_gif_sync(ctx);
+        return;
+    }
+    gd_render_frame(new_gif, new_gif->canvas);
+
+    if (gif->gif) {
+        lv_img_cache_invalidate_src(&gif->imgdsc);
+        gd_close_gif(gif->gif);
+    }
+    gif->gif = new_gif;
+    gif->imgdsc.data = new_gif->canvas;
+    gif->imgdsc.header.always_zero = 0;
+    gif->imgdsc.header.cf = LV_IMG_CF_TRUE_COLOR_ALPHA;
+    gif->imgdsc.header.h = new_gif->height;
+    gif->imgdsc.header.w = new_gif->width;
+    gif->last_call = lv_tick_get();
+    ctx->active_src = src;
+
+    /* 直接发布已解码首帧，不经过 lv_gif_set_src 中会被节流的空回调。 */
+    lv_img_set_src(ctx->gif, &gif->imgdsc);
+    lv_img_cache_invalidate_src(lv_img_get_src(ctx->gif));
+    lv_obj_invalidate(ctx->gif);
+    face_gif_sync(ctx);
+}
+
+static void face_gif_sync(face_ctx_t *ctx)
+{
+    lv_gif_t *gif = (lv_gif_t *)ctx->gif;
+    bool active = gif->gif && face_gif_visible(ctx);
+    if (active == ctx->gif_active) return;
+    if (active) lv_timer_resume(gif->timer);
+    else lv_timer_pause(gif->timer);
+    ctx->gif_active = active;
 }
 
 static void face_render(face_ctx_t *ctx)
@@ -290,6 +341,7 @@ static bool face_visible(const face_ctx_t *ctx)
 
 static bool face_gif_visible(const face_ctx_t *ctx)
 {
+    if (s_display_off) return false;
     if (!face_visible(ctx)) return false;
 
     /* 屏保/告警只是盖在主页上，并不会给主页加 hidden。只让最上层
@@ -343,14 +395,7 @@ static void face_tick(lv_timer_t *timer)
     bool visible = ctx->gif ? face_gif_visible(ctx) : face_visible(ctx);
     if (ctx->gif) {
         /* lv_gif 原生定时器不看 hidden；后台页只保留首帧，不做无效解码。 */
-        lv_gif_t *gif = (lv_gif_t *)ctx->gif;
-        if (visible && gif->gif && !ctx->gif_active) {
-            lv_timer_resume(gif->timer);
-            ctx->gif_active = true;
-        } else if ((!visible || !gif->gif) && ctx->gif_active) {
-            lv_timer_pause(gif->timer);
-            ctx->gif_active = false;
-        }
+        face_gif_sync(ctx);
     }
     if (!visible) return;
     int64_t now_ms = esp_timer_get_time() / 1000;
@@ -479,14 +524,13 @@ static void face_tick(lv_timer_t *timer)
 
 static void face_create_gif(face_ctx_t *ctx)
 {
-    /* 白底方图由父容器裁成圆形，和外侧矢量状态弧保持同一圆心。 */
+    /* 深色不透明方图由父容器裁成圆形，透明底色避免边缘露出白环。 */
     lv_obj_t *frame = lv_obj_create(ctx->root);
     lv_obj_set_size(frame, ctx->size, ctx->size);
     lv_obj_set_pos(frame, FACE_RING_MARGIN, FACE_RING_MARGIN);
     lv_obj_set_style_radius(frame, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_clip_corner(frame, true, 0);
-    lv_obj_set_style_bg_color(frame, UI_COLOR_TEXT, 0);
-    lv_obj_set_style_bg_opa(frame, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(frame, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(frame, 0, 0);
     lv_obj_set_style_pad_all(frame, 0, 0);
     lv_obj_clear_flag(frame, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
@@ -501,6 +545,14 @@ static void face_create_gif(face_ctx_t *ctx)
 static void face_deleted(lv_event_t *e)
 {
     face_ctx_t *ctx = (face_ctx_t *)lv_event_get_user_data(e);
+    face_ctx_t **link = &s_faces;
+    while (*link) {
+        if (*link == ctx) {
+            *link = ctx->next;
+            break;
+        }
+        link = &(*link)->next;
+    }
     lv_anim_del(ctx, NULL);
     lv_timer_del(ctx->timer);
     free(ctx);
@@ -528,6 +580,7 @@ lv_obj_t *ui_face_create(lv_obj_t *parent, int size)
     lv_obj_set_style_border_width(ctx->root, 0, 0);
     lv_obj_set_style_pad_all(ctx->root, 0, 0);
     lv_obj_clear_flag(ctx->root, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(ctx->root, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
     lv_obj_add_event_cb(ctx->root, face_deleted, LV_EVENT_DELETE, ctx);
 
     ctx->ring = lv_arc_create(ctx->root);
@@ -657,7 +710,28 @@ lv_obj_t *ui_face_create(lv_obj_t *parent, int size)
     }
 
     ctx->timer = lv_timer_create(face_tick, FACE_TIMER_MS, ctx);
+    ctx->next = s_faces;
+    s_faces = ctx;
+    if (s_display_off) lv_timer_pause(ctx->timer);
     return ctx->root;
+}
+
+void ui_face_set_display_off(bool off)
+{
+    if (s_display_off == off) return;
+    s_display_off = off;
+    for (face_ctx_t *ctx = s_faces; ctx; ctx = ctx->next) {
+        if (off) {
+            lv_timer_pause(ctx->timer);
+            if (ctx->gif) {
+                lv_timer_pause(((lv_gif_t *)ctx->gif)->timer);
+                ctx->gif_active = false;
+            }
+        } else {
+            lv_timer_resume(ctx->timer);
+            if (ctx->gif) face_gif_sync(ctx);
+        }
+    }
 }
 
 void ui_face_set_voice_state(lv_obj_t *face, ui_state_t state)
