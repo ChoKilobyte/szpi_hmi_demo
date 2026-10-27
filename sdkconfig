@@ -4345,8 +4345,7 @@ CONFIG_LV_USE_GRID=y
 # CONFIG_LV_USE_BMP is not set
 # default:
 # CONFIG_LV_USE_SJPG is not set
-# default:
-# CONFIG_LV_USE_GIF is not set
+CONFIG_LV_USE_GIF=y
 # default:
 # CONFIG_LV_USE_QRCODE is not set
 # default:

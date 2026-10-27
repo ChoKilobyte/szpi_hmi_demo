@@ -11,6 +11,39 @@
 #define FACE_RING_MARGIN   8
 #define FACE_TIMER_MS      60       /* 状态弧/思考轨道限制到约 17fps */
 
+/* EMBED_FILES 生成的 Flash 只读符号，GIF 压缩数据不复制到 RAM。 */
+extern const uint8_t idle_neutral_gif_start[] asm("_binary_idle_neutral_gif_start");
+extern const uint8_t happy_gif_start[] asm("_binary_happy_gif_start");
+extern const uint8_t sad_gif_start[] asm("_binary_sad_gif_start");
+extern const uint8_t surprised_gif_start[] asm("_binary_surprised_gif_start");
+extern const uint8_t thinking_gif_start[] asm("_binary_thinking_gif_start");
+extern const uint8_t sleepy_gif_start[] asm("_binary_sleepy_gif_start");
+extern const uint8_t confused_gif_start[] asm("_binary_confused_gif_start");
+extern const uint8_t screensaver_sleepy_64_gif_start[] asm("_binary_screensaver_sleepy_64_gif_start");
+extern const uint8_t alert_80_gif_start[] asm("_binary_alert_80_gif_start");
+
+#define FISH_GIF_DSC(symbol) { \
+    .header.always_zero = 0, \
+    .header.w = 0, \
+    .header.h = 0, \
+    .header.cf = LV_IMG_CF_RAW, \
+    .data_size = 0, \
+    .data = symbol, \
+}
+
+static const lv_img_dsc_t s_fish_gifs[] = {
+    [UI_FACE_NEUTRAL]   = FISH_GIF_DSC(idle_neutral_gif_start),
+    [UI_FACE_HAPPY]     = FISH_GIF_DSC(happy_gif_start),
+    [UI_FACE_SAD]       = FISH_GIF_DSC(sad_gif_start),
+    [UI_FACE_SURPRISED] = FISH_GIF_DSC(surprised_gif_start),
+    [UI_FACE_THINKING]  = FISH_GIF_DSC(thinking_gif_start),
+    [UI_FACE_SLEEPY]    = FISH_GIF_DSC(sleepy_gif_start),
+    [UI_FACE_CONFUSED]  = FISH_GIF_DSC(confused_gif_start),
+};
+
+static const lv_img_dsc_t s_screensaver_gif = FISH_GIF_DSC(screensaver_sleepy_64_gif_start);
+static const lv_img_dsc_t s_alert_gif = FISH_GIF_DSC(alert_80_gif_start);
+
 /* 参数全部按鱼身基准直径的百分比描述，同一表驱动 30/64/80/144px 各档尺寸。 */
 typedef struct {
     int eye_w, eye_h, eye_y;
@@ -48,6 +81,7 @@ typedef struct {
     lv_obj_t *blush[2];             /* 鱼鳃短纹，不再是人脸腮红 */
     lv_obj_t *mouth;
     lv_obj_t *lip[2];
+    lv_obj_t *gif;                  /* 64/80/144px 大肥鱼；30px 保持矢量 */
     lv_obj_t *ring;
     lv_obj_t *orbit[3];
     lv_timer_t *timer;
@@ -70,6 +104,19 @@ static lv_obj_t *s_status_face = NULL;
 static int pct(int size, int value)
 {
     return (size * value + 50) / 100;
+}
+
+static const lv_img_dsc_t *face_gif_source(const face_ctx_t *ctx)
+{
+    if (ctx->size == 64) return &s_screensaver_gif;
+    if (ctx->size == 80) return &s_alert_gif;
+    return &s_fish_gifs[ctx->display_emotion];
+}
+
+static void face_gif_apply(face_ctx_t *ctx)
+{
+    /* set_src 会关闭旧解码器并立即渲染新 GIF 首帧，无需额外重绘。 */
+    lv_gif_set_src(ctx->gif, face_gif_source(ctx));
 }
 
 static void face_render(face_ctx_t *ctx)
@@ -197,6 +244,10 @@ void ui_face_set_emotion(lv_obj_t *face, const char *emotion)
     ctx->display_emotion = ctx->online ? ctx->desired_emotion : UI_FACE_SLEEPY;
     ctx->from = ctx->cur;
     ctx->to = s_emotions[ctx->display_emotion];
+    if (ctx->gif) {
+        face_gif_apply(ctx);
+        return;
+    }
     lv_anim_del(ctx, emotion_exec);       /* 新情绪覆盖旧情绪，从当前属性接续 */
     lv_anim_t a;
     lv_anim_init(&a);
@@ -220,6 +271,30 @@ static bool face_visible(const face_ctx_t *ctx)
     lv_area_t coords;
     lv_obj_get_coords(ctx->root, &coords);
     return coords.x2 >= 0 && coords.y2 >= 0 && coords.x1 < 320 && coords.y1 < 240;
+}
+
+static bool face_gif_visible(const face_ctx_t *ctx)
+{
+    if (!face_visible(ctx)) return false;
+
+    /* 屏保/告警只是盖在主页上，并不会给主页加 hidden。只让最上层
+     * 全屏层里的 GIF 解码，避免被遮住的主页仍在后台逐帧刷新。 */
+    lv_obj_t *top = lv_layer_top();
+    for (int i = (int)lv_obj_get_child_cnt(top) - 1; i >= 0; i--) {
+        lv_obj_t *overlay = lv_obj_get_child(top, i);
+        if (lv_obj_has_flag(overlay, LV_OBJ_FLAG_HIDDEN)) continue;
+        lv_area_t coords;
+        lv_obj_get_coords(overlay, &coords);
+        if (coords.x1 > 0 || coords.y1 > 0 || coords.x2 < 319 || coords.y2 < 239) continue;
+
+        const lv_obj_t *obj = ctx->root;
+        while (obj) {
+            if (obj == overlay) return true;
+            obj = lv_obj_get_parent(obj);
+        }
+        return false;
+    }
+    return true;
 }
 
 static void blink_exec(void *var, int32_t value)
@@ -250,11 +325,19 @@ static lv_color_t voice_color(ui_state_t state)
 static void face_tick(lv_timer_t *timer)
 {
     face_ctx_t *ctx = (face_ctx_t *)timer->user_data;
-    if (!face_visible(ctx)) return;
+    bool visible = ctx->gif ? face_gif_visible(ctx) : face_visible(ctx);
+    if (ctx->gif) {
+        /* lv_gif 原生定时器不看 hidden；后台页只保留首帧，不做无效解码。 */
+        lv_gif_t *gif = (lv_gif_t *)ctx->gif;
+        if (visible && gif->gif) lv_timer_resume(gif->timer);
+        else lv_timer_pause(gif->timer);
+    }
+    if (!visible) return;
     int64_t now_ms = esp_timer_get_time() / 1000;
 
     /* 随机眨眼平均约 4.5s；每次完成后重新抽取 3.5–5.5s。 */
-    if (now_ms >= ctx->next_blink_ms && ctx->voice != UI_STATE_ALERT && ctx->online) {
+    if (!ctx->gif && now_ms >= ctx->next_blink_ms &&
+        ctx->voice != UI_STATE_ALERT && ctx->online) {
         ctx->next_blink_ms = now_ms + 3500 + rand() % 2001;
         lv_anim_del(ctx, blink_exec);
         lv_anim_t a;
@@ -311,13 +394,17 @@ static void face_tick(lv_timer_t *timer)
         }
     }
 
-    if (ctx->voice == UI_STATE_SPEAKING) face_render(ctx);
+    if (!ctx->gif && ctx->voice == UI_STATE_SPEAKING) face_render(ctx);
 
     int shake = 0;
     if (ctx->voice == UI_STATE_ALERT) {
         shake = lv_trigo_sin((now_ms * 360 / 180) % 360) * 4 / 32768;
     }
     lv_obj_set_style_translate_x(ctx->root, shake, 0);
+    lv_obj_set_style_translate_y(ctx->root,
+                                 !ctx->online || ctx->display_emotion == UI_FACE_SLEEPY ?
+                                 (ctx->size >= 100 ? 8 : 1) : 0, 0);
+    if (ctx->gif) return;
 
     bool alert = ctx->voice == UI_STATE_ALERT;
     lv_obj_set_style_bg_color(ctx->body,
@@ -334,9 +421,6 @@ static void face_tick(lv_timer_t *timer)
     }
     lv_obj_set_style_bg_color(ctx->fin, fin_color, 0);
     lv_obj_set_style_transform_zoom(ctx->fin, alert ? 340 : 256, 0);
-    lv_obj_set_style_translate_y(ctx->root,
-                                 !ctx->online || ctx->display_emotion == UI_FACE_SLEEPY ?
-                                 (ctx->size >= 100 ? 8 : 1) : 0, 0);
 }
 
 static void body_breath_exec(void *var, int32_t value)
@@ -345,6 +429,27 @@ static void body_breath_exec(void *var, int32_t value)
     face_ctx_t *ctx = (face_ctx_t *)lv_obj_get_user_data(lv_obj_get_parent(body));
     if (ctx && !face_visible(ctx)) return;
     lv_obj_set_style_transform_zoom(body, (lv_coord_t)value, 0);
+}
+
+static void face_create_gif(face_ctx_t *ctx)
+{
+    /* 白底方图由父容器裁成圆形，和外侧矢量状态弧保持同一圆心。 */
+    lv_obj_t *frame = lv_obj_create(ctx->root);
+    lv_obj_set_size(frame, ctx->size, ctx->size);
+    lv_obj_set_pos(frame, FACE_RING_MARGIN, FACE_RING_MARGIN);
+    lv_obj_set_style_radius(frame, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_clip_corner(frame, true, 0);
+    lv_obj_set_style_bg_color(frame, UI_COLOR_TEXT, 0);
+    lv_obj_set_style_bg_opa(frame, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(frame, 0, 0);
+    lv_obj_set_style_pad_all(frame, 0, 0);
+    lv_obj_clear_flag(frame, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+    ctx->gif = lv_gif_create(frame);
+    lv_obj_clear_flag(ctx->gif, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    /* 压缩源留在 Flash；canvas 随解码器一次分配，三档均大于 4KB，
+     * 按 SPIRAM_MALLOC_ALWAYSINTERNAL 配置落入 PSRAM；LZW 表仅解码时临时申请。 */
+    face_gif_apply(ctx);
 }
 
 static void face_deleted(lv_event_t *e)
@@ -390,87 +495,91 @@ lv_obj_t *ui_face_create(lv_obj_t *parent, int size)
     lv_obj_set_style_arc_opa(ctx->ring, LV_OPA_TRANSP, LV_PART_INDICATOR);
     lv_obj_clear_flag(ctx->ring, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 圆胖鱼身略扁，蓝到青绿渐变；尾鳍在底层，侧鳍在上层。 */
-    int body_w = size * 94 / 100;
-    int body_h = size * 72 / 100;
-    for (int i = 0; i < 2; i++) {
-        ctx->tail[i] = lv_obj_create(ctx->root);
-        lv_obj_set_size(ctx->tail[i], size * 25 / 100 + 2, size * 23 / 100 + 2);
-        lv_obj_set_pos(ctx->tail[i], FACE_RING_MARGIN - size / 20,
-                       FACE_RING_MARGIN + size * (i == 0 ? 23 : 49) / 100);
-        lv_obj_set_style_radius(ctx->tail[i], LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(ctx->tail[i], lv_color_hex(0x35BFC6), 0);
-        lv_obj_set_style_bg_opa(ctx->tail[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(ctx->tail[i], 0, 0);
-        lv_obj_set_style_pad_all(ctx->tail[i], 0, 0);
-        lv_obj_clear_flag(ctx->tail[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    }
+    if (size > 30) face_create_gif(ctx);
 
-    ctx->body = lv_obj_create(ctx->root);
-    lv_obj_set_size(ctx->body, body_w, body_h);
-    lv_obj_set_pos(ctx->body, FACE_RING_MARGIN + size * 3 / 100,
-                   FACE_RING_MARGIN + size * 14 / 100);
-    lv_obj_set_style_radius(ctx->body, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(ctx->body, lv_color_hex(0x4D6BFE), 0);
-    lv_obj_set_style_bg_grad_color(ctx->body, lv_color_hex(0x25C7B7), 0);
-    lv_obj_set_style_bg_grad_dir(ctx->body, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_opa(ctx->body, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(ctx->body, 0, 0);
-    lv_obj_set_style_shadow_width(ctx->body, 0, 0);
-    lv_obj_set_style_pad_all(ctx->body, 0, 0);
-    lv_obj_clear_flag(ctx->body, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    if (ctx->gif == NULL) {
+        /* 圆胖鱼身略扁，蓝到青绿渐变；尾鳍在底层，侧鳍在上层。 */
+        int body_w = size * 94 / 100;
+        int body_h = size * 72 / 100;
+        for (int i = 0; i < 2; i++) {
+            ctx->tail[i] = lv_obj_create(ctx->root);
+            lv_obj_set_size(ctx->tail[i], size * 25 / 100 + 2, size * 23 / 100 + 2);
+            lv_obj_set_pos(ctx->tail[i], FACE_RING_MARGIN - size / 20,
+                           FACE_RING_MARGIN + size * (i == 0 ? 23 : 49) / 100);
+            lv_obj_set_style_radius(ctx->tail[i], LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(ctx->tail[i], lv_color_hex(0x35BFC6), 0);
+            lv_obj_set_style_bg_opa(ctx->tail[i], LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(ctx->tail[i], 0, 0);
+            lv_obj_set_style_pad_all(ctx->tail[i], 0, 0);
+            lv_obj_clear_flag(ctx->tail[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        }
 
-    ctx->fin = lv_obj_create(ctx->root);
-    lv_obj_set_size(ctx->fin, size * 24 / 100 + 2, size * 15 / 100 + 2);
-    lv_obj_set_pos(ctx->fin, FACE_RING_MARGIN + size * 43 / 100,
-                   FACE_RING_MARGIN + size * 63 / 100);
-    lv_obj_set_style_radius(ctx->fin, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(ctx->fin, lv_color_hex(0x35BFC6), 0);
-    lv_obj_set_style_bg_opa(ctx->fin, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(ctx->fin, 0, 0);
-    lv_obj_set_style_pad_all(ctx->fin, 0, 0);
-    lv_obj_clear_flag(ctx->fin, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        ctx->body = lv_obj_create(ctx->root);
+        lv_obj_set_size(ctx->body, body_w, body_h);
+        lv_obj_set_pos(ctx->body, FACE_RING_MARGIN + size * 3 / 100,
+                       FACE_RING_MARGIN + size * 14 / 100);
+        lv_obj_set_style_radius(ctx->body, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(ctx->body, lv_color_hex(0x4D6BFE), 0);
+        lv_obj_set_style_bg_grad_color(ctx->body, lv_color_hex(0x25C7B7), 0);
+        lv_obj_set_style_bg_grad_dir(ctx->body, LV_GRAD_DIR_VER, 0);
+        lv_obj_set_style_bg_opa(ctx->body, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(ctx->body, 0, 0);
+        lv_obj_set_style_shadow_width(ctx->body, 0, 0);
+        lv_obj_set_style_pad_all(ctx->body, 0, 0);
+        lv_obj_clear_flag(ctx->body, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
-    for (int i = 0; i < 2; i++) {
-        ctx->eye[i] = lv_obj_create(ctx->root);
-        lv_obj_set_style_bg_color(ctx->eye[i], lv_color_hex(0x102A43), 0);
-        lv_obj_set_style_bg_opa(ctx->eye[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(ctx->eye[i], 0, 0);
-        lv_obj_set_style_pad_all(ctx->eye[i], 0, 0);
-        lv_obj_clear_flag(ctx->eye[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        ctx->fin = lv_obj_create(ctx->root);
+        lv_obj_set_size(ctx->fin, size * 24 / 100 + 2, size * 15 / 100 + 2);
+        lv_obj_set_pos(ctx->fin, FACE_RING_MARGIN + size * 43 / 100,
+                       FACE_RING_MARGIN + size * 63 / 100);
+        lv_obj_set_style_radius(ctx->fin, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(ctx->fin, lv_color_hex(0x35BFC6), 0);
+        lv_obj_set_style_bg_opa(ctx->fin, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(ctx->fin, 0, 0);
+        lv_obj_set_style_pad_all(ctx->fin, 0, 0);
+        lv_obj_clear_flag(ctx->fin, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
-        ctx->eye_glint[i] = lv_obj_create(ctx->root);
-        lv_obj_set_style_radius(ctx->eye_glint[i], LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(ctx->eye_glint[i], lv_color_hex(0xFFFFFF), 0);
-        lv_obj_set_style_bg_opa(ctx->eye_glint[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(ctx->eye_glint[i], 0, 0);
-        lv_obj_set_style_pad_all(ctx->eye_glint[i], 0, 0);
-        lv_obj_clear_flag(ctx->eye_glint[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        for (int i = 0; i < 2; i++) {
+            ctx->eye[i] = lv_obj_create(ctx->root);
+            lv_obj_set_style_bg_color(ctx->eye[i], lv_color_hex(0x102A43), 0);
+            lv_obj_set_style_bg_opa(ctx->eye[i], LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(ctx->eye[i], 0, 0);
+            lv_obj_set_style_pad_all(ctx->eye[i], 0, 0);
+            lv_obj_clear_flag(ctx->eye[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
-        ctx->blush[i] = lv_obj_create(ctx->root);
-        lv_obj_set_style_radius(ctx->blush[i], LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(ctx->blush[i], lv_color_hex(0xB2F5EA), 0);
-        lv_obj_set_style_border_width(ctx->blush[i], 0, 0);
-        lv_obj_set_style_pad_all(ctx->blush[i], 0, 0);
-        lv_obj_clear_flag(ctx->blush[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    }
+            ctx->eye_glint[i] = lv_obj_create(ctx->root);
+            lv_obj_set_style_radius(ctx->eye_glint[i], LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(ctx->eye_glint[i], lv_color_hex(0xFFFFFF), 0);
+            lv_obj_set_style_bg_opa(ctx->eye_glint[i], LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(ctx->eye_glint[i], 0, 0);
+            lv_obj_set_style_pad_all(ctx->eye_glint[i], 0, 0);
+            lv_obj_clear_flag(ctx->eye_glint[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
-    ctx->mouth = lv_obj_create(ctx->root);
-    lv_obj_set_style_radius(ctx->mouth, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(ctx->mouth, lv_color_hex(0x173B57), 0);
-    lv_obj_set_style_bg_opa(ctx->mouth, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(ctx->mouth, 0, 0);
-    lv_obj_set_style_pad_all(ctx->mouth, 0, 0);
-    lv_obj_clear_flag(ctx->mouth, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+            ctx->blush[i] = lv_obj_create(ctx->root);
+            lv_obj_set_style_radius(ctx->blush[i], LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(ctx->blush[i], lv_color_hex(0xB2F5EA), 0);
+            lv_obj_set_style_border_width(ctx->blush[i], 0, 0);
+            lv_obj_set_style_pad_all(ctx->blush[i], 0, 0);
+            lv_obj_clear_flag(ctx->blush[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        }
 
-    for (int i = 0; i < 2; i++) {
-        ctx->lip[i] = lv_obj_create(ctx->root);
-        lv_obj_set_style_radius(ctx->lip[i], LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(ctx->lip[i], lv_color_hex(0x8CF2E2), 0);
-        lv_obj_set_style_bg_opa(ctx->lip[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(ctx->lip[i], 0, 0);
-        lv_obj_set_style_pad_all(ctx->lip[i], 0, 0);
-        lv_obj_clear_flag(ctx->lip[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        ctx->mouth = lv_obj_create(ctx->root);
+        lv_obj_set_style_radius(ctx->mouth, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(ctx->mouth, lv_color_hex(0x173B57), 0);
+        lv_obj_set_style_bg_opa(ctx->mouth, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(ctx->mouth, 0, 0);
+        lv_obj_set_style_pad_all(ctx->mouth, 0, 0);
+        lv_obj_clear_flag(ctx->mouth, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+        for (int i = 0; i < 2; i++) {
+            ctx->lip[i] = lv_obj_create(ctx->root);
+            lv_obj_set_style_radius(ctx->lip[i], LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(ctx->lip[i], lv_color_hex(0x8CF2E2), 0);
+            lv_obj_set_style_bg_opa(ctx->lip[i], LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(ctx->lip[i], 0, 0);
+            lv_obj_set_style_pad_all(ctx->lip[i], 0, 0);
+            lv_obj_clear_flag(ctx->lip[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        }
     }
 
     for (int i = 0; i < 3; i++) {
@@ -484,16 +593,18 @@ lv_obj_t *ui_face_create(lv_obj_t *parent, int size)
         lv_obj_add_flag(ctx->orbit[i], LV_OBJ_FLAG_HIDDEN);
     }
 
-    face_render(ctx);
-    lv_anim_t breath;
-    lv_anim_init(&breath);
-    lv_anim_set_var(&breath, ctx->body);
-    lv_anim_set_values(&breath, 248, 256);
-    lv_anim_set_time(&breath, 1800);
-    lv_anim_set_playback_time(&breath, 1800);
-    lv_anim_set_repeat_count(&breath, LV_ANIM_REPEAT_INFINITE);
-    lv_anim_set_exec_cb(&breath, body_breath_exec);
-    lv_anim_start(&breath);
+    if (ctx->gif == NULL) {
+        face_render(ctx);
+        lv_anim_t breath;
+        lv_anim_init(&breath);
+        lv_anim_set_var(&breath, ctx->body);
+        lv_anim_set_values(&breath, 248, 256);
+        lv_anim_set_time(&breath, 1800);
+        lv_anim_set_playback_time(&breath, 1800);
+        lv_anim_set_repeat_count(&breath, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_set_exec_cb(&breath, body_breath_exec);
+        lv_anim_start(&breath);
+    }
 
     ctx->timer = lv_timer_create(face_tick, FACE_TIMER_MS, ctx);
     return ctx->root;
@@ -521,14 +632,20 @@ void ui_face_set_online(lv_obj_t *face, bool online)
     face_ctx_t *ctx = (face_ctx_t *)lv_obj_get_user_data(face);
     if (ctx == NULL || ctx->online == online) return;
     ctx->online = online;
-    lv_obj_set_style_bg_color(ctx->body,
-                              online ? lv_color_hex(0x4D6BFE) : lv_color_hex(0x607784), 0);
-    lv_obj_set_style_bg_grad_color(ctx->body,
-                                   online ? lv_color_hex(0x25C7B7) : lv_color_hex(0x44545E), 0);
+    if (ctx->gif == NULL) {
+        lv_obj_set_style_bg_color(ctx->body,
+                                  online ? lv_color_hex(0x4D6BFE) : lv_color_hex(0x607784), 0);
+        lv_obj_set_style_bg_grad_color(ctx->body,
+                                       online ? lv_color_hex(0x25C7B7) : lv_color_hex(0x44545E), 0);
+    }
     /* 在线状态只决定显示层，不能改写协议期望情绪。 */
     ctx->display_emotion = online ? ctx->desired_emotion : UI_FACE_SLEEPY;
     ctx->from = ctx->cur;
     ctx->to = s_emotions[ctx->display_emotion];
+    if (ctx->gif) {
+        face_gif_apply(ctx);
+        return;
+    }
     lv_anim_del(ctx, emotion_exec);
     lv_anim_t a;
     lv_anim_init(&a);
