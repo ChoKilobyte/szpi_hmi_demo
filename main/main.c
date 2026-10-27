@@ -580,6 +580,7 @@ static bool enter_listening(void)
 static void alert_dismiss(void)
 {
     tone_stop();
+    audio_out_set_alert_override(false);            // 恢复告警前的本机硬件音量
     if (s_alert_resume_airplay && airplay_esp32_session_active()) {
         audio_out_airplay_begin();                 // 会话仍在：恢复 44.1kHz 输出
         airplay_esp32_set_output_active(true);
@@ -748,6 +749,7 @@ static void intent_router(const intent_t *it)
         esp_timer_stop(s_think_timer);
         esp_timer_stop(s_speak_timer);
         tone_stop();
+        audio_out_set_alert_override(true);          // 警笛必须最大音量，逻辑音量留待解除后恢复
         s_alert_resume_airplay = audio_out_airplay_active();
         if (s_alert_resume_airplay) {
             airplay_esp32_set_output_active(false);  // 先停 AirPlay PCM 写入，不能让音乐继续

@@ -12,6 +12,8 @@
 #include "esp_check.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "audio_receiver.h"
 #include <inttypes.h>
@@ -38,6 +40,7 @@
 #define I2S_DOUT_PIN  CONFIG_I2S_DO_IO
 #define OUTPUT_RATE   CONFIG_OUTPUT_SAMPLE_RATE_HZ
 #define FRAME_SAMPLES 352
+#define PLAYBACK_IDLE_BIT (1U << 0)
 
 // DMA ring-buffer configuration.  Total DMA latency (in samples) is
 //   I2S_DMA_DESC_NUM × I2S_DMA_FRAME_NUM
@@ -64,6 +67,8 @@ static volatile bool flush_requested = false;
 static volatile bool playback_running = false;
 static volatile bool playback_active = false;   /* 会话进行中才允许写 DMA */
 static SemaphoreHandle_t playback_wake = NULL;
+static SemaphoreHandle_t playback_lock = NULL;
+static EventGroupHandle_t playback_events = NULL;
 static TaskHandle_t playback_task_handle = NULL;
 static volatile int source_rate = 44100;
 static volatile bool resample_reinit_needed = false;
@@ -94,19 +99,53 @@ void audio_output_get_diag(audio_output_diag_t *out)
 
 void audio_output_set_active(bool active)
 {
-  playback_active = active;
+  if (playback_lock) {
+    xSemaphoreTake(playback_lock, portMAX_DELAY);
+  }
   if (active) {
+    /* 告警暂停期间仍可能收到网络包，恢复前必须丢掉旧 PCM。 */
+    audio_receiver_flush();
+    audio_resample_reset();
+    flush_requested = false;
     diag_total_frames = 0;
     diag_first_write_logged = false;
     output_cursor_reset();
+    if (playback_events) {
+      xEventGroupClearBits(playback_events, PLAYBACK_IDLE_BIT);
+    }
+    playback_active = true;
     if (playback_wake) {
       xSemaphoreGive(playback_wake);
     }
     ESP_LOGI(TAG, "playback ACTIVE (tx=%p)", (void *)tx_handle);
   } else {
-    /* 会话结束：丢掉可能残留的 flush 请求，避免下一轮开局对已关的通道做 disable */
+    if (playback_events && playback_task_handle) {
+      xEventGroupClearBits(playback_events, PLAYBACK_IDLE_BIT);
+    }
+    playback_active = false;
     flush_requested = false;
+    if (playback_wake) {
+      xSemaphoreGive(playback_wake);
+    }
+    /* 等播放任务越过循环顶部，确认在途 i2s_channel_write 已返回。 */
+    if (playback_events && playback_task_handle) {
+      xEventGroupWaitBits(playback_events, PLAYBACK_IDLE_BIT,
+                          pdTRUE, pdTRUE, portMAX_DELAY);
+    }
+    /* 播放任务已停写，disable→enable 清掉 DMA 环中的旧音乐尾音。 */
+    if (i2s_channel_disable(tx_handle) == ESP_OK) {
+      esp_err_t err = i2s_channel_enable(tx_handle);
+      if (err != ESP_OK) {
+        ESP_LOGE(TAG, "I2S flush enable failed: %s", esp_err_to_name(err));
+      }
+    }
+    audio_receiver_flush();
+    audio_resample_reset();
+    output_cursor_reset();
     ESP_LOGI(TAG, "playback IDLE");
+  }
+  if (playback_lock) {
+    xSemaphoreGive(playback_lock);
   }
 }
 
@@ -272,6 +311,9 @@ static void playback_task(void *arg) {
     if (!playback_active) {
       /* 空闲期不写 DMA：否则静音会与提示音抢同一个 TX ring。
        * 会话开始时 audio_output_set_active(true) 会给信号量唤醒。 */
+      if (playback_events) {
+        xEventGroupSetBits(playback_events, PLAYBACK_IDLE_BIT);
+      }
       if (playback_wake) {
         xSemaphoreTake(playback_wake, pdMS_TO_TICKS(200));
       } else {
@@ -440,6 +482,12 @@ void audio_output_start(void) {
   playback_active = false;
   if (playback_wake == NULL) {
     playback_wake = xSemaphoreCreateBinary();
+  }
+  if (playback_lock == NULL) {
+    playback_lock = xSemaphoreCreateMutex();
+  }
+  if (playback_events == NULL) {
+    playback_events = xEventGroupCreate();
   }
   xTaskCreatePinnedToCore(playback_task, "audio_play", 4096, NULL,
                           AUDIO_PLAYBACK_TASK_PRIORITY, &playback_task_handle,

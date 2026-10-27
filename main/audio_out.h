@@ -34,6 +34,9 @@ esp_err_t audio_out_airplay_end(void);
 /* 本机硬件音量（ES8311 寄存器）单一数据源：0..100 */
 void audio_out_set_hw_volume(int vol);
 
+/* 告警期间强制最大音量，逻辑音量保持不变，解除后恢复 */
+void audio_out_set_alert_override(bool enabled);
+
 /* 提示音写入（AirPlay 活跃时返回 ESP_ERR_INVALID_STATE，调用方应放弃本次提示音） */
 esp_err_t audio_out_write_tone(const void *buf, size_t len, size_t *written, uint32_t timeout_ms);
 

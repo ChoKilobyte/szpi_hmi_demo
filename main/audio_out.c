@@ -13,6 +13,7 @@ static const char *TAG = "audio_out";
 
 static SemaphoreHandle_t s_lock = NULL;
 static bool s_airplay_active = false;
+static bool s_alert_override = false;
 static int s_hw_volume = VOLUME_DEFAULT;
 
 esp_err_t audio_out_init(void)
@@ -33,9 +34,17 @@ void audio_out_set_hw_volume(int vol)
     if (vol < 0) vol = 0;
     if (vol > 100) vol = 100;
     s_hw_volume = vol;
-    if (!s_airplay_active) {
+    if (!s_airplay_active && !s_alert_override) {
         bsp_codec_volume_set(s_hw_volume, NULL);   /* 会话中由 AirPlay 软件增益负责，不重复衰减 */
     }
+}
+
+void audio_out_set_alert_override(bool enabled)
+{
+    if (s_alert_override == enabled) return;
+    s_alert_override = enabled;
+    /* s_hw_volume 始终保存告警前的本机音量；期间到来的音量变更只延迟硬件写入。 */
+    bsp_codec_volume_set(enabled ? 100 : s_hw_volume, NULL);
 }
 
 esp_err_t audio_out_airplay_begin(void)
@@ -60,7 +69,7 @@ esp_err_t audio_out_airplay_begin(void)
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "切换到 44.1kHz 失败：%s", esp_err_to_name(ret));
     }
-    bsp_codec_volume_set(s_hw_volume, NULL);   /* 重开 codec 后把本机音量写回去 */
+    bsp_codec_volume_set(s_alert_override ? 100 : s_hw_volume, NULL);
     pa_en(1);
 
     xSemaphoreGive(s_lock);
@@ -85,7 +94,7 @@ esp_err_t audio_out_airplay_end(void)
         ESP_LOGW(TAG, "重开录音口失败：%s", esp_err_to_name(err));
     }
 
-    bsp_codec_volume_set(s_hw_volume, NULL);
+    bsp_codec_volume_set(s_alert_override ? 100 : s_hw_volume, NULL);
     pa_en(0);
     s_airplay_active = false;
 

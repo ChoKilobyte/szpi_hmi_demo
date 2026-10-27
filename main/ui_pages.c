@@ -119,18 +119,18 @@ static void pager_event_cb(lv_event_t *e)
 
     if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         if (s_dragging) {
-            int dy = s_offset + s_cur_page * PAGE_H;
+            int drag = s_offset - s_drag_base;      /* 相对按下位置的实际拖动增量 */
             uint32_t now = lv_tick_get();
             uint32_t dt = now - s_velocity_ref_tick;
             float velocity = dt ? (float)(s_last.y - s_velocity_ref.y) / (float)dt : 0.0f;
             int target = s_cur_page;
-            if ((dy < -PAGE_FLING_PX || velocity < -FLING_VELOCITY) && s_cur_page < UI_PAGE_COUNT - 1) {
+            if ((drag < -PAGE_FLING_PX || velocity < -FLING_VELOCITY) && s_cur_page < UI_PAGE_COUNT - 1) {
                 target++;
-            } else if ((dy > PAGE_FLING_PX || velocity > FLING_VELOCITY) && s_cur_page > 0) {
+            } else if ((drag > PAGE_FLING_PX || velocity > FLING_VELOCITY) && s_cur_page > 0) {
                 target--;
             }
             bool edge = target == s_cur_page &&
-                        ((s_cur_page == 0 && dy > 0) || (s_cur_page == UI_PAGE_COUNT - 1 && dy < 0));
+                        ((s_cur_page == 0 && drag > 0) || (s_cur_page == UI_PAGE_COUNT - 1 && drag < 0));
             s_cur_page = target;
             dots_refresh();
             page_scroll_to(-target * PAGE_H, edge ? EDGE_ANIM_MS : PAGE_ANIM_MS);
