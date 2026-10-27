@@ -1,40 +1,33 @@
 #include "ui_pages.h"
 
-#include <stdlib.h>
-
 #include "ui_page_device.h"
 #include "ui_page_home.h"
 #include "ui_page_music.h"
 #include "ui_screensaver.h"
 #include "ui_theme.h"
 
-#define PAGE_H             240
-#define DIRECTION_LOCK_PX  12
-#define PAGE_FLING_PX      72
-#define FLING_VELOCITY     0.6f
-#define EDGE_MAX_PX        8
-#define PAGE_ANIM_MS       220
-#define EDGE_ANIM_MS       160
+#define PAGE_H           UI_CONTENT_H
+#define PAGE_LAST        (UI_PAGE_COUNT - 1)
+#define PAGE_ANIM_MS     220
+#define GUIDE_ANIM_MS    300
+#define GUIDE_REVEAL_PX  24
 
-static lv_obj_t *s_view;
-static lv_obj_t *s_pages[UI_PAGE_COUNT];
+static lv_obj_t *s_cont;
 static lv_obj_t *s_dots[UI_PAGE_COUNT];
 static int s_cur_page;
-static int s_offset;
-static bool s_pressed;
-static bool s_dragging;
-static int s_drag_base;
-static lv_point_t s_start;
-static lv_point_t s_last;
-static lv_point_t s_velocity_ref;
-static uint32_t s_velocity_ref_tick;
+static int s_guide_phase;       /* 0=结束，1=露出下一页，2=回位 */
 
-static void pages_apply_offset(int offset)
+static int page_y(int idx)
 {
-    s_offset = offset;
-    for (int i = 0; i < UI_PAGE_COUNT; i++) {
-        lv_obj_set_y(s_pages[i], i * PAGE_H + s_offset);
-    }
+    return idx * PAGE_H;
+}
+
+static int page_from_scroll(void)
+{
+    int idx = (lv_obj_get_scroll_y(s_cont) + PAGE_H / 2) / PAGE_H;
+    if (idx < 0) idx = 0;
+    if (idx > PAGE_LAST) idx = PAGE_LAST;
+    return idx;
 }
 
 static void dots_refresh(void)
@@ -46,101 +39,45 @@ static void dots_refresh(void)
     }
 }
 
-static void page_anim_ready(lv_anim_t *a)
+/* LVGL 创建的原生滚动动画统一为 220ms ease_out，页点直达也走同一入口。 */
+static void scroll_begin_cb(lv_event_t *e)
 {
-    (void)a;
-    pages_apply_offset(-s_cur_page * PAGE_H);
+    ui_screensaver_activity();
+    lv_anim_t *a = lv_event_get_param(e);
+    if (a) {
+        lv_anim_set_time(a, s_guide_phase ? GUIDE_ANIM_MS : PAGE_ANIM_MS);
+        lv_anim_set_path_cb(a, lv_anim_path_ease_out);
+    }
 }
 
-static void page_offset_exec(void *var, int32_t value)
+static void scroll_end_cb(lv_event_t *e)
 {
-    (void)var;
-    pages_apply_offset(value);
-}
+    (void)e;
+    if (s_cont == NULL) return;
 
-static void page_scroll_to(int offset, int duration)
-{
-    lv_anim_del(s_view, page_offset_exec);
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, s_view);
-    lv_anim_set_values(&a, s_offset, offset);
-    lv_anim_set_time(&a, duration);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-    lv_anim_set_exec_cb(&a, page_offset_exec);
-    lv_anim_set_ready_cb(&a, page_anim_ready);
-    lv_anim_start(&a);
-}
-
-static void pager_event_cb(lv_event_t *e)
-{
-    lv_event_code_t code = lv_event_get_code(e);
-    lv_indev_t *indev = lv_indev_get_act();
-    if (code == LV_EVENT_PRESSED) {
-        ui_screensaver_activity();
-        s_drag_base = s_offset;                 /* 从转场的当前位置接管 */
-        lv_anim_del(s_view, page_offset_exec);   /* 从当前位置接管转场 */
-        s_pressed = true;
-        s_dragging = false;
-        if (indev) {
-            lv_indev_get_point(indev, &s_start);
-            s_last = s_start;
-            s_velocity_ref = s_start;
-            s_velocity_ref_tick = lv_tick_get();
-        }
+    if (s_guide_phase == 1) {
+        s_guide_phase = 2;
+        lv_obj_scroll_to_y(s_cont, 0, LV_ANIM_ON);
         return;
     }
-    if (!s_pressed || indev == NULL) return;
-
-    if (code == LV_EVENT_PRESSING) {
-        lv_point_t point;
-        lv_indev_get_point(indev, &point);
-        int dx = point.x - s_start.x;
-        int dy = point.y - s_start.y;
-        if (!s_dragging && abs(dy) > DIRECTION_LOCK_PX && abs(dy) > abs(dx) * 6 / 5) {
-            s_dragging = true;
-        }
-        if (s_dragging) {
-            if ((s_cur_page == 0 && dy > 0) || (s_cur_page == UI_PAGE_COUNT - 1 && dy < 0)) {
-                dy = dy / 4;                      /* 边界阻尼 0.25 */
-                if (dy > EDGE_MAX_PX) dy = EDGE_MAX_PX;
-                if (dy < -EDGE_MAX_PX) dy = -EDGE_MAX_PX;
-            }
-            pages_apply_offset(s_drag_base + dy);           /* 非边界 1:1 跟手 */
-        }
-        uint32_t now = lv_tick_get();
-        if (now - s_velocity_ref_tick >= 80) {
-            s_velocity_ref = s_last;
-            s_velocity_ref_tick = now;
-        }
-        s_last = point;
+    if (s_guide_phase == 2) {
+        s_guide_phase = 0;
         return;
     }
 
-    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
-        if (s_dragging) {
-            int drag = s_offset - s_drag_base;      /* 相对按下位置的实际拖动增量 */
-            uint32_t now = lv_tick_get();
-            uint32_t dt = now - s_velocity_ref_tick;
-            float velocity = dt ? (float)(s_last.y - s_velocity_ref.y) / (float)dt : 0.0f;
-            int target = s_cur_page;
-            if ((drag < -PAGE_FLING_PX || velocity < -FLING_VELOCITY) && s_cur_page < UI_PAGE_COUNT - 1) {
-                target++;
-            } else if ((drag > PAGE_FLING_PX || velocity > FLING_VELOCITY) && s_cur_page > 0) {
-                target--;
-            }
-            bool edge = target == s_cur_page &&
-                        ((s_cur_page == 0 && drag > 0) || (s_cur_page == UI_PAGE_COUNT - 1 && drag < 0));
-            s_cur_page = target;
-            dots_refresh();
-            page_scroll_to(-target * PAGE_H, edge ? EDGE_ANIM_MS : PAGE_ANIM_MS);
-        } else if (s_offset != -s_cur_page * PAGE_H) {
-            /* 转场中只是点按，未形成拖动：补回目标页，不能停在半页。 */
-            page_scroll_to(-s_cur_page * PAGE_H, PAGE_ANIM_MS);
-        }
-        s_pressed = false;
-        s_dragging = false;
+    int y = lv_obj_get_scroll_y(s_cont);
+    /* 压测产生的越界也由原生滚动动画回位；正常触摸由 LVGL 弹性滚动处理。 */
+    if (y < 0 || y > page_y(PAGE_LAST)) {
+        lv_obj_scroll_to_y(s_cont, page_y(s_cur_page), LV_ANIM_ON);
+        return;
     }
+
+    int idx = page_from_scroll();
+    int diff = y - page_y(idx);
+    if (diff < 0) diff = -diff;
+    if (diff > 4) return;       /* 松手事件先到，等吸附动画的最终落点 */
+    s_cur_page = idx;
+    dots_refresh();
 }
 
 static void dot_click_cb(lv_event_t *e)
@@ -152,90 +89,66 @@ static void dot_click_cb(lv_event_t *e)
 
 void ui_pages_goto(int idx, bool anim)
 {
-    if (s_view == NULL || idx < 0 || idx >= UI_PAGE_COUNT) return;
-    s_pressed = false;
-    s_dragging = false;
+    if (s_cont == NULL || idx < 0 || idx >= UI_PAGE_COUNT) return;
+    s_guide_phase = 0;
     s_cur_page = idx;
     dots_refresh();
-    if (anim) page_scroll_to(-idx * PAGE_H, PAGE_ANIM_MS);
-    else {
-        lv_anim_del(s_view, page_offset_exec);
-        pages_apply_offset(-idx * PAGE_H);
-    }
+    lv_obj_scroll_to_y(s_cont, page_y(idx), anim ? LV_ANIM_ON : LV_ANIM_OFF);
 }
 
 int ui_pages_current(void)
 {
+    if (s_cont) s_cur_page = page_from_scroll();
     return s_cur_page;
 }
 
 void ui_pages_test_wrap(int to_last)
 {
-    ui_pages_goto(to_last ? 0 : UI_PAGE_COUNT - 1, false);
-    pages_apply_offset(-s_cur_page * PAGE_H + (to_last ? EDGE_MAX_PX : -EDGE_MAX_PX));
-    page_scroll_to(-s_cur_page * PAGE_H, EDGE_ANIM_MS);
-}
-
-static void bubble_events_recursive(lv_obj_t *obj)
-{
-    uint32_t count = lv_obj_get_child_cnt(obj);
-    for (uint32_t i = 0; i < count; i++) {
-        lv_obj_t *child = lv_obj_get_child(obj, i);
-        lv_obj_add_flag(child, LV_OBJ_FLAG_EVENT_BUBBLE);
-        bubble_events_recursive(child);
-    }
-}
-
-static void guide_return_ready(lv_anim_t *a)
-{
-    (void)a;
-    page_scroll_to(0, 300);
+    if (s_cont == NULL) return;
+    ui_pages_goto(to_last ? UI_PAGE_HOME : PAGE_LAST, false);
+    /* 保留旧压测入口，但只验证三页边界回弹，不再循环。 */
+    lv_obj_scroll_by(s_cont, 0, to_last ? GUIDE_REVEAL_PX : -GUIDE_REVEAL_PX, LV_ANIM_ON);
 }
 
 static void first_guide(void)
 {
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, s_view);
-    lv_anim_set_values(&a, 0, -24);
-    lv_anim_set_time(&a, 300);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
-    lv_anim_set_exec_cb(&a, page_offset_exec);
-    lv_anim_set_ready_cb(&a, guide_return_ready);
-    lv_anim_start(&a);
+    s_guide_phase = 1;
+    lv_obj_scroll_to_y(s_cont, GUIDE_REVEAL_PX, LV_ANIM_ON);
 }
 
 void ui_pages_create(lv_obj_t *parent)
 {
-    s_view = lv_obj_create(parent);
-    lv_obj_set_size(s_view, 320, 240);
-    lv_obj_set_pos(s_view, 0, 0);
-    lv_obj_set_style_bg_color(s_view, UI_COLOR_BG, 0);
-    lv_obj_set_style_bg_opa(s_view, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_view, 0, 0);
-    lv_obj_set_style_radius(s_view, 0, 0);
-    lv_obj_set_style_pad_all(s_view, 0, 0);
-    lv_obj_clear_flag(s_view, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(s_view, pager_event_cb, LV_EVENT_PRESSED, NULL);
-    lv_obj_add_event_cb(s_view, pager_event_cb, LV_EVENT_PRESSING, NULL);
-    lv_obj_add_event_cb(s_view, pager_event_cb, LV_EVENT_RELEASED, NULL);
-    lv_obj_add_event_cb(s_view, pager_event_cb, LV_EVENT_PRESS_LOST, NULL);
+    /* 内容区固定在状态栏下方；触摸、惯性、吸附和弹性全部由 LVGL 处理。 */
+    s_cont = lv_obj_create(parent);
+    lv_obj_set_size(s_cont, 320, PAGE_H);
+    lv_obj_set_pos(s_cont, 0, UI_CONTENT_Y);
+    lv_obj_set_style_bg_color(s_cont, UI_COLOR_BG, 0);
+    lv_obj_set_style_bg_opa(s_cont, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_cont, 0, 0);
+    lv_obj_set_style_radius(s_cont, 0, 0);
+    lv_obj_set_style_pad_all(s_cont, 0, 0);
+    lv_obj_set_scroll_dir(s_cont, LV_DIR_VER);
+    lv_obj_set_scroll_snap_y(s_cont, LV_SCROLL_SNAP_CENTER);
+    lv_obj_set_scrollbar_mode(s_cont, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_flag(s_cont, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_ONE |
+                    LV_OBJ_FLAG_SCROLL_MOMENTUM | LV_OBJ_FLAG_SCROLL_ELASTIC);
+    lv_obj_add_event_cb(s_cont, scroll_begin_cb, LV_EVENT_SCROLL_BEGIN, NULL);
+    lv_obj_add_event_cb(s_cont, scroll_end_cb, LV_EVENT_SCROLL_END, NULL);
 
     for (int i = 0; i < UI_PAGE_COUNT; i++) {
-        s_pages[i] = lv_obj_create(s_view);
-        lv_obj_set_size(s_pages[i], 320, PAGE_H);
-        lv_obj_set_pos(s_pages[i], 0, i * PAGE_H);
-        lv_obj_set_style_bg_color(s_pages[i], UI_COLOR_BG, 0);
-        lv_obj_set_style_bg_opa(s_pages[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(s_pages[i], 0, 0);
-        lv_obj_set_style_radius(s_pages[i], 0, 0);
-        lv_obj_set_style_pad_all(s_pages[i], 0, 0);
-        lv_obj_clear_flag(s_pages[i], LV_OBJ_FLAG_SCROLLABLE);
-        if (i == UI_PAGE_HOME) ui_page_home_create(s_pages[i]);
-        if (i == UI_PAGE_MUSIC) ui_page_music_create(s_pages[i]);
-        if (i == UI_PAGE_DEVICE) ui_page_device_create(s_pages[i]);
+        lv_obj_t *page = lv_obj_create(s_cont);
+        lv_obj_set_size(page, 320, PAGE_H);
+        lv_obj_set_pos(page, 0, page_y(i));
+        lv_obj_set_style_bg_color(page, UI_COLOR_BG, 0);
+        lv_obj_set_style_bg_opa(page, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(page, 0, 0);
+        lv_obj_set_style_radius(page, 0, 0);
+        lv_obj_set_style_pad_all(page, 0, 0);
+        lv_obj_clear_flag(page, LV_OBJ_FLAG_SCROLLABLE);
+        if (i == UI_PAGE_HOME) ui_page_home_create(page);
+        if (i == UI_PAGE_MUSIC) ui_page_music_create(page);
+        if (i == UI_PAGE_DEVICE) ui_page_device_create(page);
     }
-    bubble_events_recursive(s_view);
 
     /* 页点放 layer_top：44×44 最小热区；设备卡右缘止于 272，不与热区重叠。 */
     for (int i = 0; i < UI_PAGE_COUNT; i++) {
@@ -256,7 +169,6 @@ void ui_pages_create(lv_obj_t *parent)
         lv_obj_center(s_dots[i]);
     }
     s_cur_page = UI_PAGE_HOME;
-    pages_apply_offset(0);
     dots_refresh();
     first_guide();
 }

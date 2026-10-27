@@ -21,6 +21,7 @@
 #include "audio_visual.h"
 #include "led.h"
 #include "ui_pages.h"
+#include "ui_status_bar.h"
 #include "ui_alert.h"
 #include "ui_toast.h"
 #include "tone_gen.h"
@@ -978,6 +979,7 @@ void app_main(void)
         ui_theme_init();
         lv_obj_t *scr = lv_scr_act();
         ui_pages_create(scr);             // 小安 → 音乐 → 设备，三页不循环
+        ui_status_bar_create(scr);        // 后建于内容区，24px 状态栏始终可见
         ui_face_status_create();          // layer_top 全局小脸 + 4px 状态弧
         ui_screensaver_create();          // 独立时钟屏保层，不占页号
         ui_alert_init();

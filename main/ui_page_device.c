@@ -113,8 +113,8 @@ void ui_page_device_create(lv_obj_t *parent)
     for (int i = 0; i < DEV_COUNT; i++) {
         int col = i % 2, row = i / 2;
         s_card[i] = lv_btn_create(parent);
-        lv_obj_set_size(s_card[i], 128, 104);
-        lv_obj_set_pos(s_card[i], 10 + col * 134, 10 + row * 112);
+        lv_obj_set_size(s_card[i], 128, 80);
+        lv_obj_set_pos(s_card[i], 10 + col * 134, 8 + row * 88);
         lv_obj_set_style_radius(s_card[i], 18, 0);
         lv_obj_set_style_border_width(s_card[i], 0, 0);
         lv_obj_set_style_shadow_width(s_card[i], 0, 0);

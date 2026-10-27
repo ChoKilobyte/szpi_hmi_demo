@@ -18,7 +18,7 @@ enum {
 void ui_pages_create(lv_obj_t *parent);
 void ui_pages_goto(int idx, bool anim);
 int ui_pages_current(void);
-/* 旧压力测试入口保留：现在验证边界阻尼与回弹，不再循环。 */
+/* 旧压力测试入口保留：现在验证原生边界回弹，不再循环。 */
 void ui_pages_test_wrap(int to_last);
 
 #ifdef __cplusplus
