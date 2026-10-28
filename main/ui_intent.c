@@ -13,6 +13,7 @@
 #include "ui_page_home.h"
 #include "ui_page_music.h"
 #include "ui_pages.h"
+#include "ui_quick_panel.h"
 #include "ui_screensaver.h"
 #include "ui_status_arc.h"
 #include "ui_theme.h"
@@ -164,6 +165,10 @@ static void ui_evt_dispatch(const ui_evt_t *e)
         break;
     case UI_EVT_VOLUME:
         ui_page_music_set_volume(e->arg1);
+        ui_quick_panel_set_volume(e->arg1);
+        break;
+    case UI_EVT_BRIGHTNESS:
+        ui_quick_panel_set_brightness(e->arg1);
         break;
     case UI_EVT_MUSIC_NEXT:
         ui_page_music_next_track();

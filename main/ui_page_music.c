@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ui_quick_panel.h"
+#include "ui_screensaver.h"
 #include "ui_theme.h"
 
 #define COVER_SIZE       168
@@ -448,6 +450,13 @@ void ui_page_music_set_display_off(bool off)
     if (!off && music_page_visible()) spectrum_refresh();
 }
 
+static void volume_click_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_screensaver_activity();
+    ui_quick_panel_open_volume();
+}
+
 /* C 回调单独写，三个按钮都只投现有音乐控制意图。 */
 static void control_cb(lv_event_t *e)
 {
@@ -545,6 +554,9 @@ void ui_page_music_create(lv_obj_t *parent)
     lv_obj_set_style_text_font(s_volume_label, UI_FONT_NUM_XS, 0);
     lv_obj_set_style_text_color(s_volume_label, UI_COLOR_TEXT, 0);
     lv_obj_set_style_text_align(s_volume_label, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_add_flag(s_volume_label, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(s_volume_label, 6);
+    lv_obj_add_event_cb(s_volume_label, volume_click_cb, LV_EVENT_CLICKED, NULL);
     ui_page_music_set_volume(s_volume);
 
     make_control(parent, 52, LV_SYMBOL_PREV, INTENT_MUSIC_PREV);

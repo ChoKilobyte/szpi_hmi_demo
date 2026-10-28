@@ -88,7 +88,8 @@ typedef enum {
     UI_EVT_CHAT_ADD_AI,  // text：AI 气泡（左对齐深灰白字）
     UI_EVT_CHAT_ADD_ME,  // text：我的气泡（右对齐灰）
     UI_EVT_NAV,          // arg1 = 页号
-    UI_EVT_VOLUME,       // arg1 = 0..100：音乐页音量同步
+    UI_EVT_VOLUME,       // arg1 = 0..100：音乐页与快捷面板音量同步
+    UI_EVT_BRIGHTNESS,   // arg1 = 10..100：快捷面板亮度同步
     UI_EVT_MUSIC_NEXT,   // 曲名横向滑动动画 + 进度清零
     UI_EVT_MUSIC_PREV,   // 上一首（反向滑动）；本地演示用
     UI_EVT_WRAP_TEST,    // arg1 = 1 首页→末页 / 0 末页→首页（HMI_UI_STRESS 回归用）

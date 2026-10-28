@@ -22,6 +22,7 @@
 #include "audio_visual.h"
 #include "led.h"
 #include "ui_pages.h"
+#include "ui_quick_panel.h"
 #include "ui_alert.h"
 #include "ui_toast.h"
 #include "tone_gen.h"
@@ -824,7 +825,7 @@ static void intent_router(const intent_t *it)
         if (v < 0) v = 0;
         s_volume = v;
         audio_out_set_hw_volume(v);                   // 真实调 ES8311（经仲裁层，会话中不重复衰减）
-        ui_post_evt(UI_EVT_VOLUME, v, NULL);          // 音乐页音量同步
+        ui_post_evt(UI_EVT_VOLUME, v, NULL);          // 音乐页与快捷面板音量同步
         if (v == 0) {
             ui_post_evt(UI_EVT_TOAST, 0, "已静音");
         }
@@ -836,6 +837,7 @@ static void intent_router(const intent_t *it)
         if (s_brightness < 10) s_brightness = 10;
         if (s_brightness > 100) s_brightness = 100;
         if (!s_screensaver && !s_screen_off) bsp_display_brightness_set(s_brightness);
+        ui_post_evt(UI_EVT_BRIGHTNESS, s_brightness, NULL);
         break;
 
     case INTENT_NAV_PAGE:
@@ -1028,8 +1030,11 @@ void app_main(void)
         ui_screensaver_create();          // 独立时钟屏保层，不占页号
         ui_alert_init();
         ui_toast_init();
+        ui_quick_panel_init();
         ui_intent_start_drain();
         ui_post_evt(UI_EVT_NET_STATE, 0, "");          // ui_evt 由 LVGL 任务 drain
+        ui_post_evt(UI_EVT_VOLUME, s_volume, NULL);
+        ui_post_evt(UI_EVT_BRIGHTNESS, s_brightness, NULL);
         ESP_LOGI(TAG, "[mem] ui built: internal=%u B (largest %u B) PSRAM=%u B",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),

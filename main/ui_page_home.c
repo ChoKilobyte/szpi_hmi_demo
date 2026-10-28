@@ -3,9 +3,12 @@
 #include <string.h>
 
 #include "ui_face.h"
+#include "ui_quick_panel.h"
+#include "ui_screensaver.h"
 #include "ui_theme.h"
 
 #define WAVE_COUNT 7
+#define QUICK_PANEL_LONG_PRESS_MS 600
 
 static lv_obj_t *s_face;
 static lv_obj_t *s_subtitle;
@@ -16,11 +19,30 @@ static int s_rms;
 static int s_output_rms;
 static bool s_subtitles_enabled;      /* 默认关字幕，协议文本仍由音频输出 */
 static char s_pending_subtitle[64];
+static uint32_t s_press_start;
+static bool s_long_fired;
 
 static void face_click_cb(lv_event_t *e)
 {
     (void)e;
+    /* LVGL 长按松手仍会发 CLICKED；呼出面板后不能顺带触发 PTT。 */
+    if (s_long_fired) return;
     intent_post(INTENT_PTT, 0);
+}
+
+static void home_press_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
+        s_press_start = lv_tick_get();
+        s_long_fired = false;
+        ui_screensaver_activity();
+    } else if ((code == LV_EVENT_LONG_PRESSED || code == LV_EVENT_LONG_PRESSED_REPEAT) &&
+               !s_long_fired && lv_tick_elaps(s_press_start) >= QUICK_PANEL_LONG_PRESS_MS) {
+        s_long_fired = true;
+        if (ui_quick_panel_is_visible()) ui_quick_panel_close();
+        else ui_quick_panel_open();
+    }
 }
 
 static void subtitle_opa_exec(void *var, int32_t value)
@@ -101,9 +123,14 @@ static void subtitle_show(const char *text)
 
 void ui_page_home_create(lv_obj_t *parent)
 {
+    lv_obj_add_flag(parent, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(parent, home_press_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(parent, home_press_cb, LV_EVENT_LONG_PRESSED, NULL);
+    lv_obj_add_event_cb(parent, home_press_cb, LV_EVENT_LONG_PRESSED_REPEAT, NULL);
+
     s_face = ui_face_create(parent, 144);
     lv_obj_set_pos(s_face, 80, 18);      /* 含状态弧共 160px，短句区留在脸下方 */
-    lv_obj_add_flag(s_face, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_face, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_add_event_cb(s_face, face_click_cb, LV_EVENT_CLICKED, NULL);
 
     s_subtitle = lv_label_create(parent);

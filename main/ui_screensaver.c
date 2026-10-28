@@ -2,6 +2,7 @@
 
 #include "ui_face.h"
 #include "ui_page_music.h"
+#include "ui_quick_panel.h"
 #include "ui_theme.h"
 
 #define SCREENSAVER_IDLE_MS 30000
@@ -47,7 +48,8 @@ static void saver_timer_cb(lv_timer_t *timer)
     ui_theme_clock_date_str(buf, sizeof(buf));
     lv_label_set_text(s_date, buf);
 
-    if (!s_active && s_state == UI_STATE_IDLE && lv_tick_elaps(s_last_activity) >= SCREENSAVER_IDLE_MS) {
+    if (!s_active && !ui_quick_panel_is_visible() && s_state == UI_STATE_IDLE &&
+        lv_tick_elaps(s_last_activity) >= SCREENSAVER_IDLE_MS) {
         s_active = true;
         ui_face_set_emotion(s_face, "sleepy");
         lv_obj_set_style_bg_opa(s_layer, LV_OPA_TRANSP, 0);
