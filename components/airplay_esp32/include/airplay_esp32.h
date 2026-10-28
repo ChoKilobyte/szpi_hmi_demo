@@ -16,10 +16,10 @@
 extern "C" {
 #endif
 
-/* BSP 用 I2S_CHANNEL_DEFAULT_CONFIG 建 TX（6 描述符 × 240 帧），
- * AirPlay 的时序引擎按这两个数算输出管线延迟，必须与 BSP 一致。 */
-#define AIRPLAY_I2S_DMA_DESC_NUM   6
-#define AIRPLAY_I2S_DMA_FRAME_NUM  240
+/* BSP 建 TX 时使用同一组参数；时序引擎也按这两个数计算输出管线延迟。
+ * 8×384 在 44.1kHz 下约 69.7ms，用于吸收封面/GIF 解码的总线突发。 */
+#define AIRPLAY_I2S_DMA_DESC_NUM   8
+#define AIRPLAY_I2S_DMA_FRAME_NUM  384
 
 /* AirPlay 会话/播放事件（组件 → main，main 转成意图总线） */
 typedef enum {

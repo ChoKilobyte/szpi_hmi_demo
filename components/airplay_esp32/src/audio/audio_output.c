@@ -48,7 +48,7 @@
 //
 // 【移植改动】I2S 通道不再由本文件创建：本板 ES8311 与 ES7210 共用 I2S1，
 // TX 句柄归 BSP 所有（避免同一端口出现第二个 TX channel），DMA 参数取 BSP 的
-// I2S_CHANNEL_DEFAULT_CONFIG 值（6 × 240），由 airplay_esp32.h 统一给出。
+// 配置，由 airplay_esp32.h 统一给出。
 #define I2S_DMA_DESC_NUM  AIRPLAY_I2S_DMA_DESC_NUM
 #define I2S_DMA_FRAME_NUM AIRPLAY_I2S_DMA_FRAME_NUM
 
@@ -75,12 +75,15 @@ static volatile int source_rate = 44100;
 static volatile bool resample_reinit_needed = false;
 static volatile audio_channel_mode_t channel_mode = AUDIO_CHANNEL_STEREO;
 
-/*---------------- 诊断计数器（每秒打印一次，定位"没声音"用） ----------------*/
+/*---------------- 诊断计数器（累计值，由监控任务每分钟汇总） ----------------*/
 static void output_cursor_reset(void);
-static volatile uint32_t diag_frames_read;      /* 本秒从抖动缓冲读到的帧 */
-static volatile uint32_t diag_bytes_written;    /* 本秒写入 I2S 的字节 */
-static volatile uint32_t diag_zero_reads;       /* 本秒"缓冲空"次数 */
-static volatile uint32_t diag_write_errors;     /* 本秒 i2s_channel_write 失败次数 */
+static volatile uint32_t diag_frames_read;
+static volatile uint32_t diag_bytes_written;
+static volatile uint32_t diag_zero_reads;
+static volatile uint32_t diag_write_errors;
+static volatile uint32_t diag_write_timeouts;
+static volatile uint32_t diag_low_buffer_events;
+static volatile uint32_t diag_max_write_block_us;
 static volatile uint32_t diag_last_err;         /* 最近一次写错误码 */
 static volatile uint32_t diag_total_frames;     /* 会话累计写入帧 */
 static volatile bool diag_first_write_logged;
@@ -92,10 +95,33 @@ void audio_output_get_diag(audio_output_diag_t *out)
   out->bytes_written = diag_bytes_written;
   out->zero_reads = diag_zero_reads;
   out->write_errors = diag_write_errors;
+  out->write_timeouts = diag_write_timeouts;
+  out->low_buffer_events = diag_low_buffer_events;
+  out->max_write_block_us = diag_max_write_block_us;
   out->last_err = diag_last_err;
   out->total_frames = diag_total_frames;
   out->active = playback_active;
   out->underruns = audio_output_get_underruns();
+}
+
+/* 所有 AirPlay PCM/静音写统一经过这里，确保超时、错误和阻塞时间不漏计。 */
+static esp_err_t output_write_dma(const void *buf, size_t bytes, size_t *written)
+{
+  int64_t started_us = esp_timer_get_time();
+  esp_err_t err = i2s_channel_write(tx_handle, buf, bytes, written,
+                                    pdMS_TO_TICKS(100));
+  uint32_t elapsed_us = (uint32_t)(esp_timer_get_time() - started_us);
+  if (elapsed_us > diag_max_write_block_us) {
+    diag_max_write_block_us = elapsed_us;
+  }
+  if (err != ESP_OK) {
+    diag_write_errors++;
+    diag_last_err = (uint32_t)err;
+    if (err == ESP_ERR_TIMEOUT) {
+      diag_write_timeouts++;
+    }
+  }
+  return err;
 }
 
 static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiver)
@@ -355,11 +381,11 @@ static void playback_task(void *arg) {
   }
 
   size_t written;
-  int64_t stat_sec = esp_timer_get_time();
-  uint32_t sec_frames = 0, sec_bytes = 0, sec_zero = 0, sec_err = 0;
+  bool low_buffer_active = false;
 
   while (playback_running) {
     if (!playback_active) {
+      low_buffer_active = false;
       /* 空闲期不写 DMA：否则静音会与提示音抢同一个 TX ring。
        * 会话开始时 audio_output_set_active(true) 会给信号量唤醒。 */
       if (playback_events) {
@@ -370,8 +396,6 @@ static void playback_task(void *arg) {
       } else {
         vTaskDelay(pdMS_TO_TICKS(50));
       }
-      stat_sec = esp_timer_get_time();
-      sec_frames = sec_bytes = sec_zero = sec_err = 0;
       continue;
     }
 
@@ -390,8 +414,19 @@ static void playback_task(void *arg) {
         i2s_channel_enable(tx_handle);
       }
     }
+    int buffered_frames = audio_receiver_get_buffer_frames();
+    if (buffered_frames <= 4) {
+      /* 只统计进入低水位的事件，避免空缓冲期间每 8ms 重复计数。 */
+      if (!low_buffer_active) {
+        diag_low_buffer_events++;
+        low_buffer_active = true;
+      }
+    } else {
+      low_buffer_active = false;
+    }
     size_t samples = audio_receiver_read(pcm, FRAME_SAMPLES + 1);
     if (samples > 0) {
+      diag_frames_read++;
       int16_t *play_buf = pcm;
       size_t play_samples = samples;
       if (audio_resample_is_active()) {
@@ -402,63 +437,42 @@ static void playback_task(void *arg) {
       apply_volume(play_buf, play_samples * 2);
       apply_channel_mode(play_buf, play_samples);
       led_audio_feed(play_buf, play_samples);
-      esp_err_t werr = i2s_channel_write(tx_handle, play_buf,
-                                         play_samples * 2 * sizeof(int16_t),
-                                         &written, pdMS_TO_TICKS(100));
+      esp_err_t werr = output_write_dma(play_buf,
+                                        play_samples * 2 * sizeof(int16_t),
+                                        &written);
       if (werr == ESP_OK) {
         __atomic_add_fetch(&output_submitted_frames,
                            (uint64_t)(written / (2U * sizeof(int16_t))),
                            __ATOMIC_RELAXED);
         diag_total_frames += (uint32_t)play_samples;
-        sec_frames += (uint32_t)play_samples;
-        sec_bytes += (uint32_t)written;
+        diag_bytes_written += (uint32_t)written;
         if (!diag_first_write_logged) {
           diag_first_write_logged = true;
           ESP_LOGI(TAG, "first PCM write: %u frames (%u bytes), tx=%p",
                    (unsigned)play_samples, (unsigned)written, (void *)tx_handle);
         }
       } else {
-        sec_err++;
-        diag_write_errors++;
-        diag_last_err = (uint32_t)werr;
-        if (sec_err <= 3) {
+        /* 超时会丢当前块的未写部分；保留首条错误日志，后续由 audioq 汇总。 */
+        if (diag_write_errors <= 3) {
           ESP_LOGE(TAG, "i2s write failed: %s (%d), samples=%u",
                    esp_err_to_name(werr), werr, (unsigned)play_samples);
         }
       }
       taskYIELD();
     } else {
-      sec_zero++;
       diag_zero_reads++;
       // Receiver underflow — output a frame of silence.  Block on the DMA
       // write (bounded timeout) so the write itself paces the loop, instead of a
       // short timeout plus vTaskDelay(1) which produced jittery silence.
       led_audio_feed(silence, FRAME_SAMPLES);
-      if (i2s_channel_write(tx_handle, silence,
-                            (size_t)FRAME_SAMPLES * 2 * sizeof(int16_t),
-                            &written, pdMS_TO_TICKS(100)) == ESP_OK) {
+      if (output_write_dma(silence,
+                           (size_t)FRAME_SAMPLES * 2 * sizeof(int16_t),
+                           &written) == ESP_OK) {
         __atomic_add_fetch(&output_submitted_frames,
                            (uint64_t)(written / (2U * sizeof(int16_t))),
                            __ATOMIC_RELAXED);
+        diag_bytes_written += (uint32_t)written;
       }
-    }
-
-    /* 每秒一行诊断：这一行能直接区分「没数据」「写失败」「写成功但没声」 */
-    int64_t now = esp_timer_get_time();
-    if (now - stat_sec >= 1000000) {
-      audio_stats_t st = {0};
-      audio_receiver_get_stats(&st);
-      ESP_LOGI(TAG,
-               "play1s: frames=%u bytes=%u zero=%u werr=%u(0x%x) und=%u | "
-               "rx=%u dec=%u drop=%u decerr=%u | buffered=%d",
-               (unsigned)sec_frames, (unsigned)sec_bytes, (unsigned)sec_zero,
-               (unsigned)sec_err, (unsigned)diag_last_err,
-               (unsigned)audio_output_get_underruns(), (unsigned)st.packets_received,
-               (unsigned)st.packets_decoded, (unsigned)st.packets_dropped,
-               (unsigned)st.decrypt_errors,
-               (int)audio_receiver_get_buffer_frames());
-      stat_sec = now;
-      sec_frames = sec_bytes = sec_zero = sec_err = 0;
     }
   }
 

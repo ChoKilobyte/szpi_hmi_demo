@@ -97,20 +97,24 @@ void airplay_esp32_dump_diag(void)
     audio_receiver_get_stats(&st);
     ptp_clock_get_stats(&ps);
 
-    ESP_LOGI(TAG,
-             "diag: codec=%s sr=%d stream=%d buf=%d anchor=%d playout=%d ptp=%d "
-             "off=%lldus gap=%lldus | out act=%d wrote=%u total=%u werr=%u(0x%x) "
-             "und=%u | rx=%u dec=%u drop=%u decerr=%u late=%u gaps=%u",
-             ti.codec, ti.sample_rate, ti.stream_type, ti.buffered_frames,
+    ESP_LOGI("audioq",
+             "underrun=%u timeout=%u lowbuf=%u max_block_us=%u werr=%u(0x%x) "
+             "zero=%u buf=%d late=%u gaps=%u | codec=%s sr=%d stream=%d "
+             "anchor=%d playout=%d ptp=%d off=%lldus clock_gap=%lldus "
+             "act=%d wrote=%u total=%u rx=%u dec=%u drop=%u decerr=%u",
+             (unsigned)od.underruns, (unsigned)od.write_timeouts,
+             (unsigned)od.low_buffer_events, (unsigned)od.max_write_block_us,
+             (unsigned)od.write_errors, (unsigned)od.last_err,
+             (unsigned)od.zero_reads, ti.buffered_frames,
+             (unsigned)ti.late_drops, (unsigned)ti.gaps,
+             ti.codec, ti.sample_rate, ti.stream_type,
              (int)ti.anchor_valid, (int)ti.playout_started, (int)ti.ptp_locked,
              (long long)(ps.filtered_offset_ns / 1000LL),
              (long long)((ps.last_offset_ns - ps.filtered_offset_ns) / 1000LL),
              (int)od.active, (unsigned)od.bytes_written,
-             (unsigned)od.total_frames, (unsigned)od.write_errors,
-             (unsigned)od.last_err, (unsigned)od.underruns,
+             (unsigned)od.total_frames,
              (unsigned)st.packets_received, (unsigned)st.packets_decoded,
-             (unsigned)st.packets_dropped, (unsigned)st.decrypt_errors,
-             (unsigned)ti.late_drops, (unsigned)ti.gaps);
+             (unsigned)st.packets_dropped, (unsigned)st.decrypt_errors);
 }
 
 /*---------------- 会话任务：切采样率这类慢动作放这里，别阻塞 RTSP 任务 ----------------*/
@@ -373,8 +377,8 @@ static void monitor_task(void *arg)
             session_end("60s 无音频");
         }
 
-        /* 会话中每秒一行诊断 */
-        if (s_session_active && (now - last_diag_us) > 1000000LL) {
+        /* 会话中每分钟一行汇总，避免诊断日志本身干扰播放。 */
+        if (s_session_active && (now - last_diag_us) > 60000000LL) {
             last_diag_us = now;
             airplay_esp32_dump_diag();
         }

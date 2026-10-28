@@ -60,12 +60,15 @@ esp_err_t audio_output_set_active(bool active);
 esp_err_t audio_output_pause(void);
 bool audio_output_is_active(void);
 
-/* 诊断快照（每秒清零的计数器 + 累计值），用于串口定位"没声音" */
+/* 诊断快照（累计计数），用于串口定位爆音/没声音 */
 typedef struct {
-  uint32_t frames_read;     /* 本秒从抖动缓冲读到的帧 */
-  uint32_t bytes_written;   /* 本秒写入 I2S 的字节 */
-  uint32_t zero_reads;      /* 本秒缓冲空（输出静音）次数 */
-  uint32_t write_errors;    /* 本秒 i2s_channel_write 失败次数 */
+  uint32_t frames_read;     /* 累计从抖动缓冲读到的帧 */
+  uint32_t bytes_written;   /* 累计成功写入 I2S 的字节 */
+  uint32_t zero_reads;      /* 累计缓冲空（输出静音）次数 */
+  uint32_t write_errors;    /* 累计 i2s_channel_write 失败次数 */
+  uint32_t write_timeouts;  /* 累计 I2S 写超时（含静音写）次数 */
+  uint32_t low_buffer_events; /* receiver buffer 低水位进入次数 */
+  uint32_t max_write_block_us; /* 播放任务单次 I2S 写最长阻塞时间 */
   uint32_t last_err;        /* 最近一次写错误码 */
   uint32_t total_frames;    /* 本次会话累计写入帧 */
   uint32_t underruns;       /* 累计 DMA underrun */
