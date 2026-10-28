@@ -114,7 +114,6 @@ typedef struct face_ctx {
     int64_t next_blink_ms;
 } face_ctx_t;
 
-static lv_obj_t *s_status_face = NULL;
 static face_ctx_t *s_faces = NULL;
 static bool s_display_off = false;
 
@@ -779,27 +778,4 @@ void ui_face_set_online(lv_obj_t *face, bool online)
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
     lv_anim_set_exec_cb(&a, emotion_exec);
     lv_anim_start(&a);
-}
-
-void ui_face_status_create(void)
-{
-    if (s_status_face == NULL) {
-        s_status_face = ui_face_create(lv_layer_top(), 30);
-        lv_obj_set_pos(s_status_face, 4, 4); /* 左上角落，不遮页点和音乐封面 */
-    }
-}
-
-void ui_face_status_set_state(ui_state_t state) { ui_face_set_voice_state(s_status_face, state); }
-void ui_face_status_set_levels(int mic_rms, int output_rms)
-{
-    ui_face_set_levels(s_status_face, mic_rms, output_rms);
-}
-void ui_face_status_set_online(bool online) { ui_face_set_online(s_status_face, online); }
-void ui_face_status_set_emotion(const char *emotion) { ui_face_set_emotion(s_status_face, emotion); }
-
-void ui_face_status_set_visible(bool visible)
-{
-    if (s_status_face == NULL) return;
-    if (visible) lv_obj_clear_flag(s_status_face, LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_add_flag(s_status_face, LV_OBJ_FLAG_HIDDEN);
 }

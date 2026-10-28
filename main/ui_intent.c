@@ -14,6 +14,7 @@
 #include "ui_page_music.h"
 #include "ui_pages.h"
 #include "ui_screensaver.h"
+#include "ui_status_arc.h"
 #include "ui_theme.h"
 #include "ui_toast.h"
 
@@ -104,9 +105,9 @@ bool ui_post_evt2(ui_evt_type_t type, int arg1, int arg2, const char *text)
     return s_ui_q && xQueueSend(s_ui_q, &e, 0) == pdTRUE;
 }
 
-static void face_levels_refresh(void)
+static void status_levels_refresh(void)
 {
-    ui_face_status_set_levels(s_last_mic, s_last_output);
+    ui_status_arc_set_levels(s_last_mic, s_last_output);
 }
 
 /* LVGL 任务上下文：所有控件操作集中在这里，外设/音频回调只到队列为止。 */
@@ -116,7 +117,7 @@ static void ui_evt_dispatch(const ui_evt_t *e)
     case UI_EVT_STATE:
         ui_page_home_set_state((ui_state_t)e->arg1);
         ui_page_music_set_state((ui_state_t)e->arg1);
-        ui_face_status_set_state((ui_state_t)e->arg1);
+        ui_status_arc_set_state((ui_state_t)e->arg1);
         ui_screensaver_set_state((ui_state_t)e->arg1);
         break;
     case UI_EVT_MUSIC_PLAYING:
@@ -127,29 +128,31 @@ static void ui_evt_dispatch(const ui_evt_t *e)
         s_last_mic = e->arg1;
         ui_page_home_set_rms(e->arg1);
         ui_page_music_set_rms(e->arg1);
-        face_levels_refresh();
+        status_levels_refresh();
         break;
     case UI_EVT_OUTPUT_RMS:
         s_last_output = e->arg1;
         ui_page_home_set_output_rms(e->arg1);
         ui_page_music_set_output_rms(e->arg1);
-        face_levels_refresh();
+        status_levels_refresh();
         break;
     case UI_EVT_MUSIC_PCM:
         s_last_output = e->arg2;
         ui_page_music_set_pcm(e->arg1, e->arg2);
         ui_page_music_set_output_rms(e->arg2);
         ui_page_home_set_output_rms(e->arg2);
-        face_levels_refresh();
+        status_levels_refresh();
         break;
     case UI_EVT_TOAST:
         ui_toast_show(e->text);
         break;
     case UI_EVT_ALERT_SHOW:
         ui_alert_show();
+        ui_page_music_sync_visibility();
         break;
     case UI_EVT_ALERT_HIDE:
         ui_alert_hide();
+        ui_page_music_sync_visibility();
         break;
     case UI_EVT_CHAT_ADD_AI:
         ui_page_home_set_subtitle(e->text);
@@ -181,7 +184,7 @@ static void ui_evt_dispatch(const ui_evt_t *e)
         ui_effects_wake_ripple();
         break;
     case UI_EVT_NET_STATE:
-        ui_face_status_set_online(e->arg1 != 0);
+        ui_status_arc_set_online(e->arg1 != 0);
         ui_page_home_set_online(e->arg1 != 0);
         ui_page_device_set_online(e->arg1 != 0);
         if (e->arg1 && !s_ui_online) ui_effects_wake_ripple();
@@ -208,7 +211,6 @@ static void ui_evt_dispatch(const ui_evt_t *e)
         }
         break;
     case UI_EVT_EMOTION:
-        ui_face_status_set_emotion(e->text);
         ui_page_home_set_emotion(e->text);
         break;
     case UI_EVT_SUBTITLE:
@@ -219,6 +221,7 @@ static void ui_evt_dispatch(const ui_evt_t *e)
         break;
     case UI_EVT_DISPLAY_OFF:
         ui_face_set_display_off(e->arg1 != 0);
+        ui_status_arc_set_display_off(e->arg1 != 0);
         ui_page_music_set_display_off(e->arg1 != 0);
         break;
     case UI_EVT_AUTO_ROTATE:

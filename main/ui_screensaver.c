@@ -1,6 +1,7 @@
 #include "ui_screensaver.h"
 
 #include "ui_face.h"
+#include "ui_page_music.h"
 #include "ui_theme.h"
 
 #define SCREENSAVER_IDLE_MS 30000
@@ -33,6 +34,7 @@ void ui_screensaver_activity(void)
         lv_obj_add_flag(s_layer, LV_OBJ_FLAG_HIDDEN);
         intent_post(INTENT_SCREENSAVER_EXIT, 0);
     }
+    ui_page_music_sync_visibility();
 }
 
 static void saver_timer_cb(lv_timer_t *timer)
@@ -59,6 +61,7 @@ static void saver_timer_cb(lv_timer_t *timer)
         lv_anim_set_exec_cb(&a, layer_opa_exec);
         lv_anim_start(&a);
         intent_post(INTENT_SCREENSAVER_ENTER, 0);
+        ui_page_music_sync_visibility();
     }
 }
 

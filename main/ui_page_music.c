@@ -7,8 +7,12 @@
 
 #define COVER_SIZE       168
 #define SPECTRUM_COUNT   7
+#define SPECTRUM_BAR_W   16
+#define SPECTRUM_STEP    36
+#define SPECTRUM_BASE_Y  180
 #define BG_ANIM_MS       500
 #define SPECTRUM_IDLE_MS 80
+#define IDLE_WALK_MS     300
 
 static lv_obj_t *s_page;
 static lv_obj_t *s_cover_card;
@@ -28,6 +32,8 @@ static bool s_airplay;
 static int s_mic_rms;
 static int s_output_rms;
 static int s_bands[4];
+static int s_idle_levels[SPECTRUM_COUNT] = { 18, 31, 22, 36, 25, 15, 29 };
+static uint32_t s_idle_last_step;
 static int s_track_idx;
 static int s_volume = 70;
 static int s_voice_panel_y = 240;
@@ -201,36 +207,60 @@ static bool music_page_visible(void)
     return true;
 }
 
+void ui_page_music_sync_visibility(void)
+{
+    if (s_voice_timer == NULL || s_spectrum_timer == NULL) return;
+    bool visible = music_page_visible();
+    bool voice = s_state == UI_STATE_LISTENING || s_state == UI_STATE_THINKING ||
+                 s_state == UI_STATE_SPEAKING;
+
+    /* 不可见时连定时器本身也停下，不能只在回调里提前返回。 */
+    if (visible && voice) lv_timer_resume(s_voice_timer);
+    else lv_timer_pause(s_voice_timer);
+    if (visible && s_art == NULL) lv_timer_resume(s_spectrum_timer);
+    else lv_timer_pause(s_spectrum_timer);
+}
+
 static void spectrum_refresh(void)
 {
-    static const int band_for_segment[SPECTRUM_COUNT] = { 0, 1, 2, 3, 3, 2, 1 };
+    static const int band_for_bar[SPECTRUM_COUNT] = { 0, 0, 1, 2, 2, 3, 3 };
     uint32_t accent = s_art ? s_art->palette[2] : 0x7EC8FF;
     bool pcm_active = s_playing && (s_bands[0] || s_bands[1] || s_bands[2] || s_bands[3]);
     uint32_t now_ms = lv_tick_get();
+    if (!pcm_active && lv_tick_elaps(s_idle_last_step) >= IDLE_WALK_MS) {
+        s_idle_last_step = now_ms;
+        for (int i = 0; i < SPECTRUM_COUNT; i++) {
+            /* 每 300ms 独立随机游走 ±10%，不做镜像，也不制造对称假山。 */
+            s_idle_levels[i] += rand() % 21 - 10;
+            if (s_idle_levels[i] < 4) s_idle_levels[i] = 4;
+            if (s_idle_levels[i] > 36) s_idle_levels[i] = 36;
+        }
+    }
     for (int i = 0; i < SPECTRUM_COUNT; i++) {
-        int level = pcm_active ? s_bands[band_for_segment[i]] : 0;
+        int level = pcm_active ? s_bands[band_for_bar[i]] : 0;
         lv_obj_set_style_line_width(s_segments[i], 2 + level / 25, 0);
         lv_obj_set_style_line_opa(s_segments[i], 60 + level * 195 / 100, 0);
         lv_obj_set_style_line_color(s_segments[i], lv_color_hex(accent), 0);
         int h;
         if (pcm_active) {
-            h = 28 + level * 132 / 100;
+            h = 24 + level * 96 / 100;
         } else {
-            /* 无封面且无 PCM 时也保持低频呼吸，不再退化成一排死点。 */
-            int phase = (now_ms * 360 / 1800 + i * 37) % 360;
-            h = 38 + (lv_trigo_sin(phase) + 32768) * 54 / 65536;
+            h = 12 + s_idle_levels[i] * 24 / 36;
         }
         lv_obj_set_height(s_bars[i], h);
-        lv_obj_set_y(s_bars[i], 176 - h);
-        lv_obj_set_style_bg_opa(s_bars[i], pcm_active ? 170 + level * 85 / 100 : 210, 0);
+        lv_obj_set_y(s_bars[i], SPECTRUM_BASE_Y - h);
+        lv_obj_set_style_bg_opa(s_bars[i], pcm_active ? 170 + level * 85 / 100 :
+                                170 + s_idle_levels[i] * 60 / 36, 0);
     }
 }
 
 static void spectrum_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
-    if (s_art) return;
-    if (!music_page_visible()) return;
+    if (s_art || !music_page_visible()) {
+        ui_page_music_sync_visibility();
+        return;
+    }
     spectrum_refresh();
 }
 
@@ -321,6 +351,7 @@ void ui_page_music_set_artwork(void *artwork)
         cover_transition_finish();
     }
     spectrum_refresh();
+    ui_page_music_sync_visibility();
 }
 
 static void voice_panel_y_exec(void *var, int32_t value)
@@ -368,6 +399,7 @@ void ui_page_music_set_state(ui_state_t state)
     for (int i = 0; i < SPECTRUM_COUNT; i++) {
         lv_obj_set_style_bg_color(s_voice_bars[i], color, 0);
     }
+    ui_page_music_sync_visibility();
 }
 
 void ui_page_music_set_rms(int rms)
@@ -395,7 +427,10 @@ void ui_page_music_set_pcm(int packed_bands, int output_rms)
 static void voice_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
-    if (!music_page_visible()) return;
+    if (!music_page_visible()) {
+        ui_page_music_sync_visibility();
+        return;
+    }
     int level = s_state == UI_STATE_SPEAKING ? s_output_rms : s_mic_rms;
     for (int i = 0; i < SPECTRUM_COUNT; i++) {
         int h = 4 + level * (45 + (i * 17 + level) % 55) / 100 * 28 / 100;
@@ -409,15 +444,8 @@ void ui_page_music_set_display_off(bool off)
 {
     if (s_display_off == off) return;
     s_display_off = off;
-    if (s_voice_timer == NULL || s_spectrum_timer == NULL) return;
-    if (off) {
-        lv_timer_pause(s_voice_timer);
-        lv_timer_pause(s_spectrum_timer);
-    } else {
-        lv_timer_resume(s_voice_timer);
-        lv_timer_resume(s_spectrum_timer);
-        if (music_page_visible()) spectrum_refresh();
-    }
+    ui_page_music_sync_visibility();
+    if (!off && music_page_visible()) spectrum_refresh();
 }
 
 /* C 回调单独写，三个按钮都只投现有音乐控制意图。 */
@@ -497,9 +525,9 @@ void ui_page_music_create(lv_obj_t *parent)
         lv_obj_add_flag(s_segments[i], LV_OBJ_FLAG_HIDDEN);
 
         s_bars[i] = lv_obj_create(parent);
-        lv_obj_set_size(s_bars[i], 18, 38);
-        lv_obj_set_pos(s_bars[i], 61 + i * 29, 138);
-        lv_obj_set_style_radius(s_bars[i], 9, 0);
+        lv_obj_set_size(s_bars[i], SPECTRUM_BAR_W, 24);
+        lv_obj_set_pos(s_bars[i], 8 + i * SPECTRUM_STEP, SPECTRUM_BASE_Y - 24);
+        lv_obj_set_style_radius(s_bars[i], SPECTRUM_BAR_W / 2, 0);
         lv_obj_set_style_bg_color(s_bars[i], lv_color_hex(0x7EC8FF), 0);
         lv_obj_set_style_bg_opa(s_bars[i], 100, 0);
         lv_obj_set_style_border_width(s_bars[i], 0, 0);
@@ -543,10 +571,7 @@ void ui_page_music_create(lv_obj_t *parent)
     lv_obj_add_flag(s_voice_panel, LV_OBJ_FLAG_HIDDEN);
     s_voice_timer = lv_timer_create(voice_timer_cb, 60, NULL);
     s_spectrum_timer = lv_timer_create(spectrum_timer_cb, SPECTRUM_IDLE_MS, NULL);
-    if (s_display_off) {
-        lv_timer_pause(s_voice_timer);
-        lv_timer_pause(s_spectrum_timer);
-    }
+    ui_page_music_sync_visibility();
 }
 
 void ui_page_music_set_playing(bool playing)

@@ -2,7 +2,7 @@ idf_component_register(SRCS "wifi_net.c" "main.c" "esp32_s3_szp.c" "font_alipuhu
                             "ui_theme.c" "ui_pages.c"
                             "ui_page_home.c" "ui_page_chat.c" "ui_page_music.c"
                             "ui_page_device.c" "ui_fonts.c" "ui_mascot.c"
-                            "ui_face.c" "ui_screensaver.c" "audio_visual.c"
+                            "ui_face.c" "ui_status_arc.c" "ui_screensaver.c" "audio_visual.c"
                             "ui_alert.c" "ui_toast.c" "ui_effects.c" "ui_intent.c"
                             "tone_gen.c" "gesture.c" "audio_out.c" "orientation.c"
                     INCLUDE_DIRS "."

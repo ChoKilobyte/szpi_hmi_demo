@@ -16,6 +16,7 @@
 #include "ui_fonts.h"
 #include "ui_theme.h"
 #include "ui_face.h"
+#include "ui_status_arc.h"
 #include "ui_screensaver.h"
 #include "ui_page_music.h"
 #include "audio_visual.h"
@@ -987,7 +988,7 @@ void app_main(void)
         ui_theme_init();
         lv_obj_t *scr = lv_scr_act();
         ui_pages_create(scr);             // 小安 → 音乐 → 设备，三页不循环
-        ui_face_status_create();          // layer_top 全局小脸 + 4px 状态弧
+        ui_status_arc_create();           // layer_top 底缘 4px 全宽语音状态条
         ui_screensaver_create();          // 独立时钟屏保层，不占页号
         ui_alert_init();
         ui_toast_init();

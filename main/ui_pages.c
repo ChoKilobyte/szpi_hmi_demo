@@ -1,7 +1,6 @@
 #include "ui_pages.h"
 
 #include "ui_page_device.h"
-#include "ui_face.h"
 #include "ui_page_home.h"
 #include "ui_page_music.h"
 #include "ui_screensaver.h"
@@ -38,18 +37,25 @@ static void dots_refresh(void)
         lv_obj_set_style_bg_color(s_dots[i], i == s_cur_page ? UI_COLOR_TEXT : UI_COLOR_TRACK, 0);
         lv_obj_center(s_dots[i]);
     }
-    ui_face_status_set_visible(s_cur_page != UI_PAGE_DEVICE);
+    ui_page_music_sync_visibility();
 }
 
 /* LVGL 创建的原生滚动动画统一为 220ms ease_out，页点直达也走同一入口。 */
 static void scroll_begin_cb(lv_event_t *e)
 {
     ui_screensaver_activity();
+    ui_page_music_sync_visibility();
     lv_anim_t *a = lv_event_get_param(e);
     if (a) {
         lv_anim_set_time(a, s_guide_phase ? GUIDE_ANIM_MS : PAGE_ANIM_MS);
         lv_anim_set_path_cb(a, lv_anim_path_ease_out);
     }
+}
+
+static void scroll_sync_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_page_music_sync_visibility();
 }
 
 static void scroll_end_cb(lv_event_t *e)
@@ -135,6 +141,7 @@ void ui_pages_create(lv_obj_t *parent)
     lv_obj_add_flag(s_cont, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_ONE |
                     LV_OBJ_FLAG_SCROLL_MOMENTUM | LV_OBJ_FLAG_SCROLL_ELASTIC);
     lv_obj_add_event_cb(s_cont, scroll_begin_cb, LV_EVENT_SCROLL_BEGIN, NULL);
+    lv_obj_add_event_cb(s_cont, scroll_sync_cb, LV_EVENT_SCROLL, NULL);
     lv_obj_add_event_cb(s_cont, scroll_end_cb, LV_EVENT_SCROLL_END, NULL);
 
     for (int i = 0; i < UI_PAGE_COUNT; i++) {

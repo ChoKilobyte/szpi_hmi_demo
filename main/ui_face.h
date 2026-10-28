@@ -30,14 +30,6 @@ void ui_face_set_levels(lv_obj_t *face, int mic_rms, int output_rms);
 void ui_face_set_online(lv_obj_t *face, bool online);
 void ui_face_set_display_off(bool off);
 
-/* 全局小脸 + 状态弧，建在 layer_top，三页均可见。 */
-void ui_face_status_create(void);
-void ui_face_status_set_state(ui_state_t state);
-void ui_face_status_set_levels(int mic_rms, int output_rms);
-void ui_face_status_set_online(bool online);
-void ui_face_status_set_emotion(const char *emotion);
-void ui_face_status_set_visible(bool visible);
-
 #ifdef __cplusplus
 }
 #endif

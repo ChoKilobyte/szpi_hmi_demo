@@ -32,6 +32,8 @@ void ui_page_music_set_rms(int rms);
 void ui_page_music_set_output_rms(int rms);
 void ui_page_music_set_pcm(int packed_bands, int output_rms);
 void ui_page_music_set_display_off(bool off);
+/* 翻页、屏保和告警层变化后，按真实可见性停启两组动画定时器。 */
+void ui_page_music_sync_visibility(void);
 
 #ifdef __cplusplus
 }

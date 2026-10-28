@@ -5,6 +5,7 @@
 
 #define DEV_COUNT 4
 #define ICON_PART_MAX 18
+#define ICON_STROKE 3
 
 typedef enum {
     ICON_PART_BG,
@@ -58,7 +59,7 @@ static void ack_fade_ready(lv_anim_t *a)
 
 static void card_refresh(int id)
 {
-    lv_color_t color = s_on[id] ? lv_color_hex(0x2B2B33) : UI_COLOR_TEXT2;
+    lv_color_t color = s_on[id] ? lv_color_hex(0x2B2B33) : lv_color_hex(0xE6EAF0);
     lv_obj_set_style_bg_color(s_card[id], s_on[id] ? lv_color_hex(0xFFF1E0) : lv_color_hex(0x232830), 0);
     for (int i = 0; i < s_icon_part_count[id]; i++) {
         icon_part_t *part = &s_icon_part[id][i];
@@ -92,7 +93,7 @@ static lv_obj_t *icon_rect(int id, int x, int y, int w, int h, int radius, bool 
     lv_obj_set_pos(obj, x, y);
     lv_obj_set_style_radius(obj, radius, 0);
     lv_obj_set_style_bg_opa(obj, outline ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(obj, outline ? 3 : 0, 0);
+    lv_obj_set_style_border_width(obj, outline ? ICON_STROKE : 0, 0);
     lv_obj_set_style_pad_all(obj, 0, 0);
     lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     icon_register(id, obj, outline ? ICON_PART_BORDER : ICON_PART_BG);
@@ -121,55 +122,56 @@ static void icon_line(int id, int x1, int y1, int x2, int y2, int width)
 
 static void icon_bulb(int id)
 {
-    icon_rect(id, 17, 5, 22, 24, LV_RADIUS_CIRCLE, true);
+    icon_rect(id, 16, 5, 24, 25, LV_RADIUS_CIRCLE, true);
     icon_rect(id, 23, 29, 10, 10, 3, false);
-    icon_rect(id, 21, 40, 14, 3, 2, false);
-    icon_line(id, 28, 2, 28, 5, 2);
-    icon_line(id, 8, 9, 12, 12, 2);
-    icon_line(id, 44, 12, 48, 9, 2);
-    icon_line(id, 7, 24, 12, 24, 2);
-    icon_line(id, 44, 24, 49, 24, 2);
+    icon_rect(id, 20, 40, 16, 4, 2, false);
+    icon_line(id, 28, 1, 28, 5, ICON_STROKE);
+    icon_line(id, 7, 8, 12, 13, ICON_STROKE);
+    icon_line(id, 44, 13, 49, 8, ICON_STROKE);
+    icon_line(id, 6, 24, 12, 24, ICON_STROKE);
+    icon_line(id, 44, 24, 50, 24, ICON_STROKE);
 }
 
 static void icon_snowflake(int id)
 {
-    icon_line(id, 8, 28, 48, 28, 3);
-    icon_line(id, 18, 11, 38, 45, 3);
-    icon_line(id, 18, 45, 38, 11, 3);
-    icon_line(id, 12, 23, 12, 33, 2);
-    icon_line(id, 44, 23, 44, 33, 2);
-    icon_line(id, 18, 19, 25, 16, 2);
-    icon_line(id, 13, 16, 18, 23, 2);
-    icon_line(id, 38, 37, 43, 40, 2);
-    icon_line(id, 31, 40, 38, 33, 2);
-    icon_line(id, 13, 40, 18, 33, 2);
-    icon_line(id, 18, 37, 25, 40, 2);
-    icon_line(id, 38, 23, 43, 16, 2);
-    icon_line(id, 31, 16, 38, 19, 2);
+    /* 三条主枝 + 十条枝杈共 13 条线，点数组均由部件表持久持有。 */
+    icon_line(id, 8, 28, 48, 28, ICON_STROKE);
+    icon_line(id, 18, 11, 38, 45, ICON_STROKE);
+    icon_line(id, 18, 45, 38, 11, ICON_STROKE);
+    icon_line(id, 12, 22, 12, 34, ICON_STROKE);
+    icon_line(id, 44, 22, 44, 34, ICON_STROKE);
+    icon_line(id, 18, 19, 26, 15, ICON_STROKE);
+    icon_line(id, 12, 15, 18, 23, ICON_STROKE);
+    icon_line(id, 38, 37, 44, 41, ICON_STROKE);
+    icon_line(id, 30, 41, 38, 33, ICON_STROKE);
+    icon_line(id, 12, 41, 18, 33, ICON_STROKE);
+    icon_line(id, 18, 37, 26, 41, ICON_STROKE);
+    icon_line(id, 38, 23, 44, 15, ICON_STROKE);
+    icon_line(id, 30, 15, 38, 19, ICON_STROKE);
 }
 
 static void icon_curtain(int id)
 {
-    icon_rect(id, 5, 5, 46, 3, 2, false);
+    icon_rect(id, 5, 5, 46, 4, 2, false);
     icon_rect(id, 3, 4, 4, 5, LV_RADIUS_CIRCLE, false);
     icon_rect(id, 49, 4, 4, 5, LV_RADIUS_CIRCLE, false);
     icon_rect(id, 9, 10, 16, 35, 4, true);
     icon_rect(id, 31, 10, 16, 35, 4, true);
-    icon_line(id, 14, 12, 14, 42, 2);
-    icon_line(id, 20, 12, 20, 42, 2);
-    icon_line(id, 36, 12, 36, 42, 2);
-    icon_line(id, 42, 12, 42, 42, 2);
-    icon_rect(id, 8, 30, 18, 3, 1, false);
-    icon_rect(id, 30, 30, 18, 3, 1, false);
+    icon_line(id, 14, 11, 14, 44, ICON_STROKE);
+    icon_line(id, 20, 11, 20, 44, ICON_STROKE);
+    icon_line(id, 36, 11, 36, 44, ICON_STROKE);
+    icon_line(id, 42, 11, 42, 44, ICON_STROKE);
+    icon_rect(id, 8, 30, 18, 4, 1, false);
+    icon_rect(id, 30, 30, 18, 4, 1, false);
 }
 
 static void icon_socket(int id)
 {
     icon_rect(id, 8, 5, 40, 45, 10, true);
-    icon_rect(id, 17, 16, 5, 13, 2, false);
-    icon_rect(id, 34, 16, 5, 13, 2, false);
-    icon_rect(id, 26, 33, 4, 7, 2, false);
-    icon_rect(id, 22, 40, 12, 3, 2, false);
+    icon_rect(id, 16, 15, 6, 15, 2, false);
+    icon_rect(id, 34, 15, 6, 15, 2, false);
+    icon_rect(id, 26, 33, 5, 8, 2, false);
+    icon_rect(id, 21, 41, 14, 4, 2, false);
 }
 
 static void card_event_cb(lv_event_t *e)
