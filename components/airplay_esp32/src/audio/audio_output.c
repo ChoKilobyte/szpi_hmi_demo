@@ -41,6 +41,8 @@
 #define OUTPUT_RATE   CONFIG_OUTPUT_SAMPLE_RATE_HZ
 #define FRAME_SAMPLES 352
 #define PLAYBACK_IDLE_BIT (1U << 0)
+#define LOW_BUFFER_THRESHOLD_MS \
+  ((uint32_t)I2S_DMA_DESC_NUM * I2S_DMA_FRAME_NUM * 1000U / OUTPUT_RATE)
 
 // DMA ring-buffer configuration.  Total DMA latency (in samples) is
 //   I2S_DMA_DESC_NUM × I2S_DMA_FRAME_NUM
@@ -84,11 +86,14 @@ static volatile uint32_t diag_write_errors;
 static volatile uint32_t diag_write_timeouts;
 static volatile uint32_t diag_low_buffer_events;
 static volatile uint32_t diag_max_write_block_us;
+static volatile uint32_t diag_max_loop_gap_us;
+static int64_t diag_last_write_us;
 static volatile uint32_t diag_last_err;         /* 最近一次写错误码 */
 static volatile uint32_t diag_total_frames;     /* 会话累计写入帧 */
 static volatile bool diag_first_write_logged;
+static uint32_t output_underruns;
 
-void audio_output_get_diag(audio_output_diag_t *out)
+void audio_output_get_diag(audio_output_diag_t *out, bool reset_peaks)
 {
   if (!out) return;
   out->frames_read = diag_frames_read;
@@ -98,16 +103,29 @@ void audio_output_get_diag(audio_output_diag_t *out)
   out->write_timeouts = diag_write_timeouts;
   out->low_buffer_events = diag_low_buffer_events;
   out->max_write_block_us = diag_max_write_block_us;
+  out->max_loop_gap_us = diag_max_loop_gap_us;
   out->last_err = diag_last_err;
   out->total_frames = diag_total_frames;
   out->active = playback_active;
   out->underruns = audio_output_get_underruns();
+  if (reset_peaks) {
+    diag_max_write_block_us = 0;
+    diag_max_loop_gap_us = 0;
+  }
 }
 
 /* 所有 AirPlay PCM/静音写统一经过这里，确保超时、错误和阻塞时间不漏计。 */
 static esp_err_t output_write_dma(const void *buf, size_t bytes, size_t *written)
 {
   int64_t started_us = esp_timer_get_time();
+  if (diag_last_write_us != 0) {
+    uint32_t loop_gap_us = (uint32_t)(started_us - diag_last_write_us);
+    if (loop_gap_us > diag_max_loop_gap_us) {
+      diag_max_loop_gap_us = loop_gap_us;
+    }
+  }
+  diag_last_write_us = started_us;
+  *written = 0;
   esp_err_t err = i2s_channel_write(tx_handle, buf, bytes, written,
                                     pdMS_TO_TICKS(100));
   uint32_t elapsed_us = (uint32_t)(esp_timer_get_time() - started_us);
@@ -122,6 +140,41 @@ static esp_err_t output_write_dma(const void *buf, size_t bytes, size_t *written
     }
   }
   return err;
+}
+
+/* disable/enable 会清 TX DMA；先 mute 并等一个 descriptor，避免从任意波形
+ * 位置硬切。只操作 TX，不碰接收缓冲、锚点或重采样输入。 */
+static esp_err_t output_dma_reset(const char *reason)
+{
+  if (!tx_handle) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  esp_err_t ret = airplay_esp32_set_output_mute(true);
+  if (ret != ESP_OK) {
+    ESP_LOGW(TAG, "DMA reset mute failed (%s): %s", reason, esp_err_to_name(ret));
+  }
+  uint32_t descriptor_ms =
+      (I2S_DMA_FRAME_NUM * 1000U + OUTPUT_RATE - 1U) / OUTPUT_RATE;
+  vTaskDelay(pdMS_TO_TICKS(descriptor_ms) + 1);
+
+  esp_err_t err = i2s_channel_disable(tx_handle);
+  if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+    /* 已 disabled 时也重新 enable，保证起播后通道处于确定状态。 */
+    err = i2s_channel_enable(tx_handle);
+  }
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "DMA reset failed (%s): %s", reason, esp_err_to_name(err));
+    ret = err;
+  }
+  esp_err_t unmute_err = airplay_esp32_set_output_mute(false);
+  if (unmute_err != ESP_OK) {
+    ESP_LOGE(TAG, "DMA reset unmute failed (%s): %s", reason,
+             esp_err_to_name(unmute_err));
+    if (ret == ESP_OK) {
+      ret = unmute_err;
+    }
+  }
+  return ret;
 }
 
 static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiver)
@@ -147,11 +200,28 @@ static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiv
 
   esp_err_t ret = ESP_OK;
   if (active) {
+    /* 清掉上一轮 16kHz 提示音的 TX 残留，但不清接收缓冲。 */
+    ret = output_dma_reset("session start");
+    if (ret != ESP_OK) {
+      xSemaphoreGive(playback_lock);
+      return ret;
+    }
     /* 启动不能清接收缓冲：兜底会话由首个音频包触发，此时锚点和 PCM
      * 已经建立；清掉后 buffered 流可能没有下一次锚点而永久无声。 */
     flush_requested = false;
+    diag_frames_read = 0;
+    diag_bytes_written = 0;
+    diag_zero_reads = 0;
+    diag_write_errors = 0;
+    diag_write_timeouts = 0;
+    diag_low_buffer_events = 0;
+    diag_max_write_block_us = 0;
+    diag_max_loop_gap_us = 0;
+    diag_last_write_us = 0;
+    diag_last_err = 0;
     diag_total_frames = 0;
     diag_first_write_logged = false;
+    __atomic_store_n(&output_underruns, 0, __ATOMIC_RELAXED);
     output_cursor_reset();
     if (playback_events) {
       xEventGroupClearBits(playback_events, PLAYBACK_IDLE_BIT);
@@ -181,18 +251,7 @@ static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiv
                                  pdTRUE, pdTRUE, pdMS_TO_TICKS(250)) != 0;
     }
     if (idle && tx_handle) {
-      esp_err_t err = i2s_channel_disable(tx_handle);
-      if (err == ESP_OK) {
-        err = i2s_channel_enable(tx_handle);
-        if (err != ESP_OK) {
-          ESP_LOGE(TAG, "I2S flush enable failed: %s", esp_err_to_name(err));
-          ret = err;
-        }
-      } else if (err != ESP_ERR_INVALID_STATE) {
-        /* 已 disabled 是安全的停写状态；其他错误必须告知调用方。 */
-        ESP_LOGE(TAG, "I2S flush disable failed: %s", esp_err_to_name(err));
-        ret = err;
-      }
+      ret = output_dma_reset(flush_receiver ? "session stop" : "pause");
       if (ret == ESP_OK) {
         playback_stopped = true;
       }
@@ -244,7 +303,6 @@ bool audio_output_is_active(void)
 static uint64_t output_submitted_frames;
 static uint64_t output_sent_frames;
 static uint64_t output_lost_frames;
-static uint32_t output_underruns;
 
 static bool IRAM_ATTR audio_output_on_sent(i2s_chan_handle_t handle,
                                            i2s_event_data_t *event,
@@ -278,7 +336,11 @@ static uint32_t output_queued_frames(void) {
     /* The ring ran dry: rebase so queued reads 0 and remember how much
      * output time went out as silence. */
     __atomic_store_n(&output_lost_frames, sent - submitted, __ATOMIC_RELAXED);
-    output_underruns++;
+    /* auto_clear 在启动/空闲时也会让 sent 前进；只有会话中且首次提交
+     * 成功后才算真实 underrun，避免启动假阳性。 */
+    if (playback_active && submitted > 0) {
+      output_underruns++;
+    }
     return 0;
   }
 
@@ -406,16 +468,14 @@ static void playback_task(void *arg) {
     if (flush_requested) {
       flush_requested = false;
       audio_resample_reset();
+      esp_err_t err = output_dma_reset("flush");
       output_cursor_reset();
-      /* 只有通道确实处于 enabled 时才做 disable→enable 清 DMA：
-       * 会话切换时 BSP 刚关过 codec，通道可能已经 disabled，
-       * 无条件 disable 会刷 "i2s_channel_disable: the channel has not been enabled yet"。 */
-      if (i2s_channel_disable(tx_handle) == ESP_OK) {
-        i2s_channel_enable(tx_handle);
+      if (err != ESP_OK) {
+        ESP_LOGW(TAG, "flush DMA reset failed: %s", esp_err_to_name(err));
       }
     }
-    int buffered_frames = audio_receiver_get_buffer_frames();
-    if (buffered_frames <= 4) {
+    uint32_t buffered_ms = audio_receiver_get_buffer_ms();
+    if (buffered_ms < LOW_BUFFER_THRESHOLD_MS) {
       /* 只统计进入低水位的事件，避免空缓冲期间每 8ms 重复计数。 */
       if (!low_buffer_active) {
         diag_low_buffer_events++;
@@ -440,12 +500,13 @@ static void playback_task(void *arg) {
       esp_err_t werr = output_write_dma(play_buf,
                                         play_samples * 2 * sizeof(int16_t),
                                         &written);
+      /* 超时也可能已经写入一部分；无论返回值如何都推进硬件时间轴。 */
+      __atomic_add_fetch(&output_submitted_frames,
+                         (uint64_t)(written / (2U * sizeof(int16_t))),
+                         __ATOMIC_RELAXED);
+      diag_bytes_written += (uint32_t)written;
       if (werr == ESP_OK) {
-        __atomic_add_fetch(&output_submitted_frames,
-                           (uint64_t)(written / (2U * sizeof(int16_t))),
-                           __ATOMIC_RELAXED);
         diag_total_frames += (uint32_t)play_samples;
-        diag_bytes_written += (uint32_t)written;
         if (!diag_first_write_logged) {
           diag_first_write_logged = true;
           ESP_LOGI(TAG, "first PCM write: %u frames (%u bytes), tx=%p",
@@ -465,14 +526,13 @@ static void playback_task(void *arg) {
       // write (bounded timeout) so the write itself paces the loop, instead of a
       // short timeout plus vTaskDelay(1) which produced jittery silence.
       led_audio_feed(silence, FRAME_SAMPLES);
-      if (output_write_dma(silence,
-                           (size_t)FRAME_SAMPLES * 2 * sizeof(int16_t),
-                           &written) == ESP_OK) {
-        __atomic_add_fetch(&output_submitted_frames,
-                           (uint64_t)(written / (2U * sizeof(int16_t))),
-                           __ATOMIC_RELAXED);
-        diag_bytes_written += (uint32_t)written;
-      }
+      (void)output_write_dma(silence,
+                             (size_t)FRAME_SAMPLES * 2 * sizeof(int16_t),
+                             &written);
+      __atomic_add_fetch(&output_submitted_frames,
+                         (uint64_t)(written / (2U * sizeof(int16_t))),
+                         __ATOMIC_RELAXED);
+      diag_bytes_written += (uint32_t)written;
     }
   }
 

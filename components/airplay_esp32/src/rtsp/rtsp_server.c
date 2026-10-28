@@ -13,6 +13,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 
 #include "airplay_tasks.h"
@@ -157,7 +158,7 @@ static void client_task(void *pvParameters) {
     close(slot->socket);
     slot->socket = -1;
     slot->task = NULL;
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
     return;
   }
   slot->conn = conn;
@@ -185,7 +186,7 @@ static void client_task(void *pvParameters) {
     close(slot->socket);
     slot->socket = -1;
     slot->task = NULL;
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
     return;
   }
 
@@ -375,7 +376,7 @@ cleanup:
   slot->should_stop = false;
   slot->is_old = false;
 
-  vTaskDelete(NULL);
+  vTaskDeleteWithCaps(NULL);
 }
 
 // Signal old client to stop (non-blocking)
@@ -492,10 +493,10 @@ static void server_task(void *pvParameters) {
 
     // Start new client task immediately.
     clients[new_slot].task = NULL;
-    BaseType_t task_ret =
-        xTaskCreatePinnedToCore(client_task, "rtsp_client", CLIENT_STACK_SIZE,
-                                (void *)(intptr_t)new_slot, 5,
-                                &clients[new_slot].task, AIRPLAY_AUDIO_CORE);
+    BaseType_t task_ret = xTaskCreatePinnedToCoreWithCaps(
+        client_task, "rtsp_client", CLIENT_STACK_SIZE,
+        (void *)(intptr_t)new_slot, 5, &clients[new_slot].task,
+        AIRPLAY_AUDIO_CORE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         AIRPLAY_TASK_LOG("rtsp_client", AIRPLAY_AUDIO_CORE, 5);
     if (task_ret != pdPASS || clients[new_slot].task == NULL) {
       ESP_LOGE(TAG, "Failed to create client task");

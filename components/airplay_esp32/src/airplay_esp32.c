@@ -26,6 +26,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
@@ -58,12 +59,14 @@ static bool s_running = false;
 static volatile bool s_session_active = false;
 static volatile bool s_rtsp_connected = false;
 static QueueHandle_t s_session_q = NULL;
+static atomic_flag s_diag_dumping = ATOMIC_FLAG_INIT;
 static volatile bool s_stop_retry_pending = false;
 
 /* 看门狗：用音频包计数判断"真的有流"，不依赖 RTSP 命令时序 */
 static uint32_t s_last_packets = 0;
 static int64_t s_last_packet_us = 0;
 static int64_t s_session_start_us = 0;
+static int64_t s_last_diag_us = 0;
 static uint32_t s_last_artwork_version = 0;
 
 /*---------------- 供组件内部（audio_output.c 等）取用 ----------------*/
@@ -71,6 +74,11 @@ static uint32_t s_last_artwork_version = 0;
 void *airplay_get_i2s_tx_handle(void)
 {
     return s_cfg.i2s_tx_handle;
+}
+
+esp_err_t airplay_esp32_set_output_mute(bool mute)
+{
+    return s_cfg.audio_mute ? s_cfg.audio_mute(mute) : ESP_OK;
 }
 
 size_t airplay_esp32_copy_artwork(uint8_t *dst, size_t cap)
@@ -85,43 +93,69 @@ size_t airplay_esp32_copy_artwork(uint8_t *dst, size_t cap)
 
 /*---------------- 诊断 ----------------*/
 
+static uint32_t diag_delta(uint32_t current, uint32_t previous)
+{
+    /* 输出计数器在新会话清零；接收侧计数器也可能在 SETUP 时重置。 */
+    return current >= previous ? current - previous : current;
+}
+
 void airplay_esp32_dump_diag(void)
 {
+    static audio_output_diag_t prev_od;
+    static audio_receiver_timing_info_t prev_ti;
+    static audio_stats_t prev_st;
     audio_receiver_timing_info_t ti;
     audio_output_diag_t od;
     audio_stats_t st;
     ptp_stats_t ps;
 
+    /* 分钟 dump 与会话边界 dump 可能并发；静态原子标志不消耗内部堆。 */
+    if (atomic_flag_test_and_set(&s_diag_dumping)) {
+        return;
+    }
     audio_receiver_get_timing_info(&ti);
-    audio_output_get_diag(&od);
+    audio_output_get_diag(&od, true);
     audio_receiver_get_stats(&st);
     ptp_clock_get_stats(&ps);
 
     ESP_LOGI("audioq",
-             "underrun=%u timeout=%u lowbuf=%u max_block_us=%u werr=%u(0x%x) "
-             "zero=%u buf=%d late=%u gaps=%u | codec=%s sr=%d stream=%d "
+             "underrun=+%u timeout=+%u lowbuf=+%u max_block_us=%u max_loop_gap_us=%u "
+             "werr=+%u(0x%x) zero=+%u buf=%ums/%dpk late=+%u gaps=+%u | "
+             "codec=%s sr=%d stream=%d "
              "anchor=%d playout=%d ptp=%d off=%lldus clock_gap=%lldus "
-             "act=%d wrote=%u total=%u rx=%u dec=%u drop=%u decerr=%u",
-             (unsigned)od.underruns, (unsigned)od.write_timeouts,
-             (unsigned)od.low_buffer_events, (unsigned)od.max_write_block_us,
-             (unsigned)od.write_errors, (unsigned)od.last_err,
-             (unsigned)od.zero_reads, ti.buffered_frames,
-             (unsigned)ti.late_drops, (unsigned)ti.gaps,
+             "act=%d read=+%u wrote=+%u total=%u rx=+%u dec=+%u drop=+%u decerr=+%u",
+             (unsigned)diag_delta(od.underruns, prev_od.underruns),
+             (unsigned)diag_delta(od.write_timeouts, prev_od.write_timeouts),
+             (unsigned)diag_delta(od.low_buffer_events, prev_od.low_buffer_events),
+             (unsigned)od.max_write_block_us, (unsigned)od.max_loop_gap_us,
+             (unsigned)diag_delta(od.write_errors, prev_od.write_errors),
+             (unsigned)od.last_err,
+             (unsigned)diag_delta(od.zero_reads, prev_od.zero_reads),
+             (unsigned)ti.buffered_ms, ti.buffered_frames,
+             (unsigned)diag_delta(ti.late_drops, prev_ti.late_drops),
+             (unsigned)diag_delta(ti.gaps, prev_ti.gaps),
              ti.codec, ti.sample_rate, ti.stream_type,
              (int)ti.anchor_valid, (int)ti.playout_started, (int)ti.ptp_locked,
              (long long)(ps.filtered_offset_ns / 1000LL),
              (long long)((ps.last_offset_ns - ps.filtered_offset_ns) / 1000LL),
-             (int)od.active, (unsigned)od.bytes_written,
+             (int)od.active,
+             (unsigned)diag_delta(od.frames_read, prev_od.frames_read),
+             (unsigned)diag_delta(od.bytes_written, prev_od.bytes_written),
              (unsigned)od.total_frames,
-             (unsigned)st.packets_received, (unsigned)st.packets_decoded,
-             (unsigned)st.packets_dropped, (unsigned)st.decrypt_errors);
+             (unsigned)diag_delta(st.packets_received, prev_st.packets_received),
+             (unsigned)diag_delta(st.packets_decoded, prev_st.packets_decoded),
+             (unsigned)diag_delta(st.packets_dropped, prev_st.packets_dropped),
+             (unsigned)diag_delta(st.decrypt_errors, prev_st.decrypt_errors));
+    prev_od = od;
+    prev_ti = ti;
+    prev_st = st;
+    atomic_flag_clear(&s_diag_dumping);
 }
 
 /*---------------- 会话任务：切采样率这类慢动作放这里，别阻塞 RTSP 任务 ----------------*/
 
-/* 内部 RAM 余量探针：真机曾因内部 RAM 只剩 7.6KB 导致 audio_recv（12KB 栈）
- * 创建失败、AM 报"无法选取 AirPlay 装置"。这里在服务就绪/会话开始时各测一次，
- * 直接给出"还能不能建 12KB 任务"的结论。 */
+/* 会话余量探针：四个连接期任务栈与实际代码一样显式放 PSRAM，
+ * TCB 仍占内部 RAM；这里验证服务就绪后能完整建立 4/4。 */
 static void headroom_probe_task(void *arg)
 {
     (void)arg;
@@ -140,7 +174,7 @@ static void log_mem_step(const char *step)
 /* 与各任务实际栈保持一致（rtsp_client / event_port / audio_recv / ctrl_recv）：
  * 会话建立时这 4 个任务会依次创建，这里同时建 4 个同尺寸空任务来"预演"一次，
  * 直接回答"AM 连接时还能不能建起来"。 */
-#define PROBE_RTSP_STACK   6144
+#define PROBE_RTSP_STACK   8192
 #define PROBE_EVENT_STACK  3072
 #define PROBE_RECV_STACK   12288
 #define PROBE_CTRL_STACK   3072
@@ -157,8 +191,9 @@ void airplay_esp32_log_headroom(const char *when)
     TaskHandle_t h[4] = {NULL};
     int ok = 0;
     for (int i = 0; i < 4; i++) {
-        if (xTaskCreatePinnedToCore(headroom_probe_task, names[i], stacks[i], NULL,
-                                    1, &h[i], AIRPLAY_AUDIO_CORE) == pdPASS &&
+        if (xTaskCreatePinnedToCoreWithCaps(
+                headroom_probe_task, names[i], stacks[i], NULL, 1, &h[i],
+                AIRPLAY_AUDIO_CORE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS &&
             h[i] != NULL) {
             ok++;
         }
@@ -170,12 +205,12 @@ void airplay_esp32_log_headroom(const char *when)
 
     for (int i = 0; i < 4; i++) {
         if (h[i]) {
-            vTaskDelete(h[i]);
+            vTaskDeleteWithCaps(h[i]);
         }
     }
 
     ESP_LOGI(TAG,
-             "[%s] internal=%u B (largest %u) | 会话模拟 6K+3K+12K+3K 任务: %d/4 建成, "
+             "[%s] internal=%u B (largest %u) | PSRAM栈会话模拟 8K+3K+12K+3K 任务: %d/4 建成, "
              "建后 free=%u B (largest %u)",
              when, (unsigned)free_before, (unsigned)largest_before, ok,
              (unsigned)free_after, (unsigned)largest_after);
@@ -222,8 +257,13 @@ static void session_task(void *arg)
                 continue;
             }
             ESP_LOGI(TAG, "AirPlay 会话开始（I2S 44.1kHz，播放任务已激活）");
+            airplay_esp32_dump_diag();
             if (s_cfg.on_event) s_cfg.on_event(AIRPLAY_EVT_SESSION_BEGIN, 0, 0, NULL);
         } else {
+            if (cmd == SESSION_CMD_END) {
+                /* 在计数器清零和 DMA 清场前留下本会话最终汇总。 */
+                airplay_esp32_dump_diag();
+            }
             esp_err_t output_err = session_audio_end();
             if (output_err != ESP_OK) {
                 /* 待办不随队列 reset 丢失：每 100ms 重试停写、DMA/flush/cursor 和 codec 清场。 */
@@ -247,6 +287,7 @@ static void session_begin(const char *why)
     if (s_session_active || s_session_q == NULL) return;
     s_session_active = true;
     s_session_start_us = esp_timer_get_time();
+    s_last_diag_us = s_session_start_us;
     s_last_packet_us = s_session_start_us;
     /* 队列里可能残留上一轮 END：清掉再排 BEGIN */
     xQueueReset(s_session_q);
@@ -352,7 +393,6 @@ static void on_rtsp_event(rtsp_event_t event, const rtsp_event_data_t *data,
 static void monitor_task(void *arg)
 {
     (void)arg;
-    int64_t last_diag_us = 0;
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -378,8 +418,8 @@ static void monitor_task(void *arg)
         }
 
         /* 会话中每分钟一行汇总，避免诊断日志本身干扰播放。 */
-        if (s_session_active && (now - last_diag_us) > 60000000LL) {
-            last_diag_us = now;
+        if (s_session_active && (now - s_last_diag_us) > 60000000LL) {
+            s_last_diag_us = now;
             airplay_esp32_dump_diag();
         }
     }

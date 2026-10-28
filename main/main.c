@@ -302,7 +302,13 @@ static void artwork_decode_task(void *arg)
 
         uint8_t *jpg = heap_caps_malloc((size_t)req.len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (jpg == NULL) {
-            jpg = heap_caps_malloc((size_t)req.len, MALLOC_CAP_DEFAULT);
+            /* 小封面才允许占内部 RAM；大块回退会挤占会话任务和解码工作缓冲。 */
+            if (req.len <= 32 * 1024) {
+                jpg = heap_caps_malloc((size_t)req.len,
+                                       MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            } else {
+                ESP_LOGW(TAG, "封面 JPEG 放弃内部 RAM 回退（%d B > 32KB）", req.len);
+            }
         }
         if (jpg == NULL) {
             ESP_LOGW(TAG, "封面 JPEG 缓冲分配失败（%d B）", req.len);
@@ -357,10 +363,24 @@ static void artwork_decode_task(void *arg)
         }
         /* 所有档都小于 168 时保留原尺寸，由 LVGL 抗锯齿上采样。 */
         cfg.out_scale = pick_scale;
+        uint32_t pick_maxdim = pick.width > pick.height ? pick.width : pick.height;
+        if (pick_maxdim > 512 || pick.output_len == 0 ||
+            pick.output_len > 512 * 512 * 2) {
+            ESP_LOGW(TAG, "封面超出解码预算：%ux%u/%zu B，保留旧封面",
+                     pick.width, pick.height, pick.output_len);
+            heap_caps_free(jpg);
+            continue;
+        }
 
         uint8_t *rgb = heap_caps_malloc(pick.output_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (rgb == NULL) {
-            rgb = heap_caps_malloc(pick.output_len, MALLOC_CAP_DEFAULT);
+            if (pick.output_len <= 32 * 1024) {
+                rgb = heap_caps_malloc(pick.output_len,
+                                       MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            } else {
+                ESP_LOGW(TAG, "封面 RGB565 放弃内部 RAM 回退（%zu B > 32KB）",
+                         pick.output_len);
+            }
         }
         if (rgb == NULL) {
             ESP_LOGW(TAG, "封面 RGB565 缓冲分配失败（%zu B）", pick.output_len);
@@ -379,6 +399,13 @@ static void artwork_decode_task(void *arg)
         heap_caps_free(jpg);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "封面解码失败：%s（%zu B）", esp_err_to_name(err), got);
+            heap_caps_free(rgb);
+            continue;
+        }
+        uint32_t decoded_maxdim = info.width > info.height ? info.width : info.height;
+        if (decoded_maxdim > 512 || info.output_len > 512 * 512 * 2) {
+            ESP_LOGW(TAG, "封面解码结果超预算：%ux%u/%zu B，保留旧封面",
+                     info.width, info.height, info.output_len);
             heap_caps_free(rgb);
             continue;
         }
@@ -443,6 +470,7 @@ static void airplay_on_event(airplay_evt_t evt, int value, int value2, const cha
 /* 会话边界交给仲裁层：切 44.1k / 关麦克风 / 功放 */
 static esp_err_t airplay_audio_begin(void) { return audio_out_airplay_begin(); }
 static esp_err_t airplay_audio_end(void)   { return audio_out_airplay_end(); }
+static esp_err_t airplay_audio_mute(bool mute) { return bsp_codec_mute_set(mute); }
 
 static QueueHandle_t s_airplay_svc_q = NULL;
 
@@ -554,6 +582,7 @@ static void airplay_init(void)
         .i2s_tx_handle = bsp_i2s_get_tx_handle(),
         .audio_begin = airplay_audio_begin,
         .audio_end = airplay_audio_end,
+        .audio_mute = airplay_audio_mute,
         .on_event = airplay_on_event,
     };
     esp_err_t err = airplay_esp32_init(&cfg);
@@ -770,10 +799,10 @@ static void intent_router(const intent_t *it)
         esp_timer_stop(s_think_timer);
         esp_timer_stop(s_speak_timer);
         tone_stop();
-        audio_out_set_alert_override(true);          // 警笛必须最大音量，逻辑音量留待解除后恢复
         if (audio_out_airplay_active()) {
             alert_pause_airplay();                  // 保留锚点，恢复时自动追上实时位置
         }
+        audio_out_set_alert_override(true);          // 先确认停写，再把警笛拉到最大音量
         s_state = UI_STATE_ALERT;
         ui_post_evt(UI_EVT_STATE, s_state, NULL);
         ui_post_evt(UI_EVT_ALERT_SHOW, 0, NULL);

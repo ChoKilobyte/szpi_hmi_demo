@@ -60,7 +60,7 @@ esp_err_t audio_output_set_active(bool active);
 esp_err_t audio_output_pause(void);
 bool audio_output_is_active(void);
 
-/* 诊断快照（累计计数），用于串口定位爆音/没声音 */
+/* 诊断快照（会话累计计数），用于串口定位爆音/没声音 */
 typedef struct {
   uint32_t frames_read;     /* 累计从抖动缓冲读到的帧 */
   uint32_t bytes_written;   /* 累计成功写入 I2S 的字节 */
@@ -69,12 +69,14 @@ typedef struct {
   uint32_t write_timeouts;  /* 累计 I2S 写超时（含静音写）次数 */
   uint32_t low_buffer_events; /* receiver buffer 低水位进入次数 */
   uint32_t max_write_block_us; /* 播放任务单次 I2S 写最长阻塞时间 */
+  uint32_t max_loop_gap_us;   /* 相邻两次 DMA 写入口的最大间隔 */
   uint32_t last_err;        /* 最近一次写错误码 */
   uint32_t total_frames;    /* 本次会话累计写入帧 */
   uint32_t underruns;       /* 累计 DMA underrun */
   bool active;              /* 会话是否在进行 */
 } audio_output_diag_t;
-void audio_output_get_diag(audio_output_diag_t *out);
+/* reset_peaks=true 时快照后清零两个峰值，供“本分钟最大值”统计。 */
+void audio_output_get_diag(audio_output_diag_t *out, bool reset_peaks);
 
 /**
  * Stop the AirPlay playback task (for yielding I2S to another source)

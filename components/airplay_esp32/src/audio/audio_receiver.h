@@ -97,6 +97,8 @@ void audio_receiver_get_stats(audio_stats_t *stats);
 
 /* 诊断：抖动缓冲里当前的帧数 */
 int audio_receiver_get_buffer_frames(void);
+/* 诊断：按当前 codec 的每包样本数和采样率换算的缓冲毫秒数 */
+uint32_t audio_receiver_get_buffer_ms(void);
 
 /* 诊断：锚点/同步/编码状态快照 */
 typedef struct {
@@ -108,6 +110,7 @@ typedef struct {
   uint32_t gaps;
   uint32_t late_drops;
   int buffered_frames;
+  uint32_t buffered_ms;
   int sample_rate;
   int stream_type;      /* 96=实时 UDP, 103=缓冲 TCP */
   char codec[32];

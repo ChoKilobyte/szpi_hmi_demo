@@ -16,9 +16,10 @@
 extern "C" {
 #endif
 
-/* BSP 建 TX 时使用同一组参数；时序引擎也按这两个数计算输出管线延迟。
- * 8×384 在 44.1kHz 下约 69.7ms，用于吸收封面/GIF 解码的总线突发。 */
-#define AIRPLAY_I2S_DMA_DESC_NUM   8
+/* BSP 建 TX/RX 时使用同一组参数；时序引擎也按这两个数计算输出管线延迟。
+ * 6×384 在 44.1kHz 下约 52.2ms；TX+RX 合计比旧 6×240 多 6912B，
+ * 不再采用会让内部 DMA 一次多占 13056B 的 8×384。 */
+#define AIRPLAY_I2S_DMA_DESC_NUM   6
 #define AIRPLAY_I2S_DMA_FRAME_NUM  384
 
 /* AirPlay 会话/播放事件（组件 → main，main 转成意图总线） */
@@ -45,6 +46,8 @@ typedef struct {
     esp_err_t (*audio_begin)(void);
     /* 会话结束：在同一仲裁锁内停写清场、切回 16kHz；告警时保持 PA 开启 */
     esp_err_t (*audio_end)(void);
+    /* 清 DMA 前临时 mute codec，避免从任意波形位置硬切产生爆音 */
+    esp_err_t (*audio_mute)(bool mute);
 
     /* 事件回调（在组件内部任务上下文中调用，不要在里面长阻塞） */
     airplay_evt_cb_t on_event;
@@ -85,6 +88,7 @@ int airplay_esp32_volume_percent(void);
 
 /* 组件内部使用（audio_output.c 取共享的 I2S TX 句柄） */
 void *airplay_get_i2s_tx_handle(void);
+esp_err_t airplay_esp32_set_output_mute(bool mute);
 
 /* 取最近一张封面（原始 JPEG/PNG 字节）到调用方缓冲。
  * 返回拷到的字节数，0 = 没有可用封面/缓冲太小。 */
@@ -93,7 +97,7 @@ size_t airplay_esp32_copy_artwork(uint8_t *dst, size_t cap);
 /* 诊断：把当前会话的同步/缓冲状态打进一行日志（组件内部每秒自动调用） */
 void airplay_esp32_dump_diag(void);
 
-/* 诊断：打印内部 RAM 余量，并用 12KB 任务栈做一次"receiver 任务能否创建"的探针 */
+/* 诊断：按实际 PSRAM 栈配置预演四个会话任务，打印 4/4 与内部 RAM 余量 */
 void airplay_esp32_log_headroom(const char *when);
 
 #ifdef __cplusplus

@@ -14,7 +14,9 @@
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
+#include "esp_heap_caps.h"
 #include "sodium.h"
 
 #include "airplay_tasks.h"
@@ -268,7 +270,7 @@ static void event_port_task(void *pvParameters) {
   }
   event_listen_socket = -1;
   event_task_handle = NULL;
-  vTaskDelete(NULL);
+  vTaskDeleteWithCaps(NULL);
 }
 
 static bool event_port_wait_for_task_stopped(int timeout_ticks) {
@@ -289,10 +291,10 @@ esp_err_t rtsp_start_event_port_task(int listen_socket) {
   event_task_should_stop = false;
   event_listen_socket = -1;
   event_task_handle = NULL;
-  BaseType_t ret =
-      xTaskCreatePinnedToCore(event_port_task, "event_port", EVENT_STACK_SIZE,
-                              (void *)(intptr_t)listen_socket, 5,
-                              &event_task_handle, AIRPLAY_AUDIO_CORE);
+  BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(
+      event_port_task, "event_port", EVENT_STACK_SIZE,
+      (void *)(intptr_t)listen_socket, 5, &event_task_handle,
+      AIRPLAY_AUDIO_CORE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
       AIRPLAY_TASK_LOG("event_port", AIRPLAY_AUDIO_CORE, 5);
   if (ret != pdPASS) {
     event_task_handle = NULL;

@@ -626,8 +626,8 @@ static esp_err_t bsp_audio_init(void)
     }
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(BSP_I2S_NUM, I2S_ROLE_MASTER);
-    /* 默认 6×240 只有约 32.7ms（44.1kHz）余量，封面/GIF 解码造成总线突发时
-     * 容易把 DMA 饿空。加大到约 69.7ms，播放任务仍保持最高音频优先级。 */
+    /* TX/RX 共用这组参数：6×384 提供约 52.2ms 余量，内部 DMA 合计
+     * 18432B，比旧 6×240 仅增加 6912B，给会话任务栈保留内部 RAM。 */
     chan_cfg.dma_desc_num = AIRPLAY_I2S_DMA_DESC_NUM;
     chan_cfg.dma_frame_num = AIRPLAY_I2S_DMA_FRAME_NUM;
     chan_cfg.auto_clear = true; // 自动清 DMA 残留数据
@@ -660,6 +660,9 @@ static esp_err_t bsp_audio_init(void)
         goto err;
     }
 
+    ESP_LOGI(TAG, "[mem] I2S DMA ready: internal=%u B (largest %u B)",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     return ESP_OK;
 
 err:

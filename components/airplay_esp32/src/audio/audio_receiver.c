@@ -581,6 +581,18 @@ int audio_receiver_get_buffer_frames(void) {
   return audio_buffer_get_frame_count(&receiver.buffer);
 }
 
+uint32_t audio_receiver_get_buffer_ms(void) {
+  if (!receiver.buffer.pool || !receiver.stream ||
+      receiver.stream->format.sample_rate <= 0 ||
+      receiver.stream->format.frame_size <= 0) {
+    return 0;
+  }
+  uint64_t samples = (uint64_t)audio_receiver_get_buffer_frames() *
+                     (uint32_t)receiver.stream->format.frame_size;
+  return (uint32_t)(samples * 1000ULL /
+                    (uint32_t)receiver.stream->format.sample_rate);
+}
+
 /* 诊断：当前锚点/同步状态（定位"没声音"用） */
 void audio_receiver_get_timing_info(audio_receiver_timing_info_t *info) {
   if (!info) {
@@ -593,6 +605,7 @@ void audio_receiver_get_timing_info(audio_receiver_timing_info_t *info) {
   info->gaps = receiver.timing.gaps;
   info->late_drops = receiver.stats.late_frames;
   info->buffered_frames = audio_receiver_get_buffer_frames();
+  info->buffered_ms = audio_receiver_get_buffer_ms();
   info->sample_rate = receiver.stream ? receiver.stream->format.sample_rate : 0;
   info->stream_type = receiver.stream ? (int)receiver.stream->type : 0;
   info->expected_rtp_valid = receiver.timing.expected_rtp_valid;

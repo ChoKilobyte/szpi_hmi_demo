@@ -12,6 +12,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/idf_additions.h"
 
 #include "audio_crypto.h"
 #include "network/socket_utils.h"
@@ -367,7 +368,7 @@ static void receiver_task(void *pvParameters) {
   if (!packet) {
     ESP_LOGE(TAG, "Failed to allocate receiver packet buffer");
     state->task_handle = NULL;
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
     return;
   }
 
@@ -381,7 +382,7 @@ static void receiver_task(void *pvParameters) {
   }
 
   state->task_handle = NULL;
-  vTaskDelete(NULL);
+  vTaskDeleteWithCaps(NULL);
 }
 
 static uint64_t nctoh64(const uint8_t *data) {
@@ -411,7 +412,7 @@ static void control_receiver_task(void *pvParameters) {
   if (!packet) {
     ESP_LOGE(TAG, "Failed to allocate control packet buffer");
     state->control_task_handle = NULL;
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
     return;
   }
   struct sockaddr_in src_addr;
@@ -499,7 +500,7 @@ static void control_receiver_task(void *pvParameters) {
   }
 
   state->control_task_handle = NULL;
-  vTaskDelete(NULL);
+  vTaskDeleteWithCaps(NULL);
 }
 
 static bool realtime_wait_for_tasks_stopped(audio_receiver_state_t *state,
@@ -557,9 +558,10 @@ static esp_err_t realtime_start(audio_stream_t *stream, uint16_t port) {
            (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
   state->task_handle = NULL;
-  BaseType_t task_ret = xTaskCreatePinnedToCore(
+  BaseType_t task_ret = xTaskCreatePinnedToCoreWithCaps(
       receiver_task, "audio_recv", AUDIO_RECV_STACK_SIZE, stream, 8,
-      &state->task_handle, AUDIO_TASK_CORE);
+      &state->task_handle, AUDIO_TASK_CORE,
+      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (task_ret != pdPASS || !state->task_handle) {
     ESP_LOGE(TAG, "Failed to create receiver task");
     if (state->control_socket > 0) {
@@ -574,9 +576,10 @@ static esp_err_t realtime_start(audio_stream_t *stream, uint16_t port) {
 
   if (state->control_socket > 0) {
     state->control_task_handle = NULL;
-    task_ret = xTaskCreatePinnedToCore(
+    task_ret = xTaskCreatePinnedToCoreWithCaps(
         control_receiver_task, "ctrl_recv", AUDIO_CTRL_STACK_SIZE, stream, 7,
-        &state->control_task_handle, AUDIO_TASK_CORE);
+        &state->control_task_handle, AUDIO_TASK_CORE,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (task_ret != pdPASS || !state->control_task_handle) {
       ESP_LOGE(TAG, "Failed to create control receiver task");
       close(state->control_socket);

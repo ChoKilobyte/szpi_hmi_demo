@@ -14,6 +14,7 @@ static const char *TAG = "audio_out";
 
 static SemaphoreHandle_t s_lock = NULL;
 static bool s_airplay_active = false;
+static bool s_airplay_stop_pending = false;
 static bool s_alert_override = false;
 static int s_hw_volume = VOLUME_DEFAULT;
 
@@ -37,7 +38,7 @@ void audio_out_set_hw_volume(int vol)
     if (s_lock == NULL) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_hw_volume = vol;
-    if (!s_airplay_active && !s_alert_override) {
+    if (!s_airplay_active && !s_alert_override && !s_airplay_stop_pending) {
         bsp_codec_volume_set(s_hw_volume, NULL);   /* 会话中由 AirPlay 软件增益负责，不重复衰减 */
     }
     xSemaphoreGive(s_lock);
@@ -50,7 +51,11 @@ void audio_out_set_alert_override(bool enabled)
     if (s_alert_override != enabled) {
         s_alert_override = enabled;
         /* s_hw_volume 始终保存告警前的本机音量；期间到来的音量变更只延迟硬件写入。 */
-        bsp_codec_volume_set(enabled ? 100 : s_hw_volume, NULL);
+        if (s_airplay_stop_pending) {
+            ESP_LOGW(TAG, "AirPlay 停写未确认，延迟告警音量切换");
+        } else {
+            bsp_codec_volume_set(enabled ? 100 : s_hw_volume, NULL);
+        }
     }
     xSemaphoreGive(s_lock);
 }
@@ -82,6 +87,7 @@ esp_err_t audio_out_airplay_begin(void)
     /* 告警始终拥有本机输出。新会话只记录网络生命周期，不得在告警期间激活 44.1k 播放。 */
     if (s_alert_override) {
         esp_err_t ret = airplay_esp32_set_session_output_active(false);
+        s_airplay_stop_pending = ret != ESP_OK;
         s_airplay_active = false;
         if (ret == ESP_OK) ret = audio_out_restore_local_locked();
         pa_en(1);
@@ -120,6 +126,7 @@ esp_err_t audio_out_airplay_begin(void)
         xSemaphoreGive(s_lock);
         return ret;
     }
+    s_airplay_stop_pending = false;
     pa_en(1);
 
     xSemaphoreGive(s_lock);
@@ -138,6 +145,7 @@ static esp_err_t audio_out_airplay_stop(bool full_flush)
     bool was_airplay_active = s_airplay_active;
     esp_err_t ret = full_flush ? airplay_esp32_set_session_output_active(false)
                                : airplay_esp32_set_output_active(false);
+    s_airplay_stop_pending = ret != ESP_OK;
     /* 即使停写暂未确认，也先释放本机仲裁状态；session 任务会重试完整清场。 */
     s_airplay_active = false;
     if (ret == ESP_OK) {
@@ -145,7 +153,10 @@ static esp_err_t audio_out_airplay_stop(bool full_flush)
     } else {
         ESP_LOGE(TAG, "停写未确认，暂保持 codec 并等待重试：%s", esp_err_to_name(ret));
     }
-    bsp_codec_volume_set(s_alert_override ? 100 : s_hw_volume, NULL);
+    if (!s_airplay_stop_pending) {
+        /* 停写失败时保持原音量；100ms 重试成功后再应用告警/本机音量。 */
+        bsp_codec_volume_set(s_alert_override ? 100 : s_hw_volume, NULL);
+    }
     if (s_alert_override) {
         pa_en(1);                          /* 红屏告警绝不能被会话结束静音 */
     } else if (was_airplay_active) {
