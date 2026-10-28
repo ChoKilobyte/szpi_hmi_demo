@@ -86,6 +86,9 @@ bool airplay_esp32_remote_play_pause(void);
 /* 远端（iPhone）当前音量百分比 0..100，未设置过返回 -1 */
 int airplay_esp32_volume_percent(void);
 
+/* 本机音量百分比 0..100；会话播放时与远端 Q15 增益相乘，不影响空闲默认值。 */
+void airplay_esp32_set_local_volume(int percent);
+
 /* 组件内部使用（audio_output.c 取共享的 I2S TX 句柄） */
 void *airplay_get_i2s_tx_handle(void);
 esp_err_t airplay_esp32_set_output_mute(bool mute);

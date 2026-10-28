@@ -643,6 +643,12 @@ static void alert_dismiss(void)
 
 static void intent_router(const intent_t *it)
 {
+    if (it->type == INTENT_VOL_SET || it->type == INTENT_BRIGHTNESS_SET) {
+        ESP_LOGI(TAG, "%s reached router: payload=%d screen_off=%d screensaver=%d alert=%d",
+                 it->type == INTENT_VOL_SET ? "INTENT_VOL_SET" : "INTENT_BRIGHTNESS_SET",
+                 it->payload, s_screen_off, s_screensaver, s_state == UI_STATE_ALERT);
+    }
+
     /* 告警只拦截用户控制入口；网络/AirPlay/时钟/方向等后台状态仍须同步。 */
     if (s_state == UI_STATE_ALERT) {
         if (it->type == INTENT_ALERT_DISMISS || it->type == INTENT_PTT || it->type == INTENT_WAKE) {
@@ -825,6 +831,7 @@ static void intent_router(const intent_t *it)
         if (v < 0) v = 0;
         s_volume = v;
         audio_out_set_hw_volume(v);                   // 真实调 ES8311（经仲裁层，会话中不重复衰减）
+        if (audio_out_airplay_active()) airplay_esp32_set_local_volume(v);
         ui_post_evt(UI_EVT_VOLUME, v, NULL);          // 音乐页与快捷面板音量同步
         if (v == 0) {
             ui_post_evt(UI_EVT_TOAST, 0, "已静音");
@@ -836,7 +843,13 @@ static void intent_router(const intent_t *it)
         s_brightness = it->payload;
         if (s_brightness < 10) s_brightness = 10;
         if (s_brightness > 100) s_brightness = 100;
-        if (!s_screensaver && !s_screen_off) bsp_display_brightness_set(s_brightness);
+        /* 能拖到亮度滑条就说明用户正在看屏；清掉可能残留的状态，避免写入被静默跳过。 */
+        if (s_screen_off) {
+            s_screen_off = false;
+            ui_post_evt(UI_EVT_DISPLAY_OFF, 0, NULL);
+        }
+        s_screensaver = false;
+        bsp_display_brightness_set(s_brightness);
         ui_post_evt(UI_EVT_BRIGHTNESS, s_brightness, NULL);
         break;
 

@@ -116,7 +116,9 @@ esp_err_t audio_out_airplay_begin(void)
 
     /* codec 正确后才占有输出；playback 状态迁移与采样率切换在同一把仲裁锁内完成。 */
     s_airplay_active = true;
-    bsp_codec_volume_set(s_hw_volume, NULL);
+    /* AirPlay 的总增益 = 远端 Q15 × 本机 Q15；codec 保持满幅，避免本机音量衰减两次。 */
+    bsp_codec_volume_set(100, NULL);
+    airplay_esp32_set_local_volume(s_hw_volume);
     ret = airplay_esp32_set_session_output_active(true);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "AirPlay 播放激活失败：%s", esp_err_to_name(ret));

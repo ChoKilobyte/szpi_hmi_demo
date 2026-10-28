@@ -275,6 +275,8 @@ esp_err_t bsp_display_brightness_set(int brightness_percent)
     uint32_t duty_cycle = (1023 * brightness_percent) / 100;
     ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, LCD_LEDC_CH, duty_cycle));
     ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE, LCD_LEDC_CH));
+    ESP_LOGI(TAG, "LEDC backlight written: channel=%d duty=%lu/1023",
+             LCD_LEDC_CH, (unsigned long)duty_cycle);
 
     return ESP_OK;
 }
@@ -902,6 +904,7 @@ esp_err_t bsp_codec_mute_set(bool enable)
 esp_err_t bsp_codec_volume_set(int volume, int *volume_set)
 {
     esp_err_t ret = esp_codec_dev_set_out_vol(play_dev_handle, volume);
+    ESP_LOGI(TAG, "ES8311 volume written: volume=%d result=%s", volume, esp_err_to_name(ret));
     if (volume_set) {
         *volume_set = volume;
     }

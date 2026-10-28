@@ -76,6 +76,7 @@ static TaskHandle_t playback_task_handle = NULL;
 static volatile int source_rate = 44100;
 static volatile bool resample_reinit_needed = false;
 static volatile audio_channel_mode_t channel_mode = AUDIO_CHANNEL_STEREO;
+static volatile int32_t local_volume_q15 = 32768;
 
 /*---------------- 诊断计数器（累计值，由监控任务每分钟汇总） ----------------*/
 static void output_cursor_reset(void);
@@ -382,7 +383,7 @@ static void apply_volume(int16_t *buf, size_t n) {
   // ~3 ms time constant and a worst-case per-frame gain step of ~0.4%,
   // with a minimum step of 1 so the ramp always completes.
   static int32_t cur_q15 = -1;
-  int32_t target = airplay_get_volume_q15();
+  int32_t target = (airplay_get_volume_q15() * local_volume_q15) >> 15;
   if (cur_q15 < 0) {
     cur_q15 = target; // first call: no audio has played yet, jump silently
   }
@@ -398,6 +399,17 @@ static void apply_volume(int16_t *buf, size_t n) {
     buf[i] = (int16_t)(((int32_t)buf[i] * cur_q15) >> 15);
   }
 #endif
+}
+
+void airplay_esp32_set_local_volume(int percent) {
+  if (percent < 0) percent = 0;
+  if (percent > 100) percent = 100;
+  int32_t local_q15 = (percent * 32768) / 100;
+  local_volume_q15 = local_q15;
+  int32_t remote_q15 = airplay_get_volume_q15();
+  ESP_LOGI(TAG, "AirPlay gain: local=%d%% remote_q15=%ld local_q15=%ld combined_q15=%ld",
+           percent, (long)remote_q15, (long)local_q15,
+           (long)((remote_q15 * local_q15) >> 15));
 }
 
 // Apply the selected channel mode to an interleaved stereo buffer (L,R,...).
