@@ -503,6 +503,9 @@ void ui_page_music_create(lv_obj_t *parent)
     lv_obj_clear_flag(s_cover_card, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     s_cover_old = lv_img_create(s_cover_card);
     s_cover_new = lv_img_create(s_cover_card);
+    /* 显式走 LVGL 插值缩放，避免封面放大或缩小时退化为最近邻。 */
+    lv_img_set_antialias(s_cover_old, true);
+    lv_img_set_antialias(s_cover_new, true);
     lv_obj_center(s_cover_old);
     lv_obj_center(s_cover_new);
     lv_obj_add_flag(s_cover_old, LV_OBJ_FLAG_HIDDEN);

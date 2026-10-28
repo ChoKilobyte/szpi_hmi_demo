@@ -326,34 +326,36 @@ static void artwork_decode_task(void *arg)
             .flags.swap_color_bytes = 1,
         };
 
-        /* 选缩放：从 1:1 往 1/8 找第一个能塞进 168×168 的档位（保证清晰度） */
+        /* 从 1/8 往 1:1 找长边仍不小于 168 的最小档，显示时只缩小、不上采样。 */
         static const esp_jpeg_image_scale_t scales[] = {
-            JPEG_IMAGE_SCALE_0, JPEG_IMAGE_SCALE_1_2,
-            JPEG_IMAGE_SCALE_1_4, JPEG_IMAGE_SCALE_1_8,
+            JPEG_IMAGE_SCALE_1_8, JPEG_IMAGE_SCALE_1_4,
+            JPEG_IMAGE_SCALE_1_2, JPEG_IMAGE_SCALE_0,
         };
+        static const char *scale_names[] = { "1/8", "1/4", "1/2", "1/1" };
         esp_jpeg_image_output_t info = {0};
         esp_jpeg_image_output_t pick = {0};
-        esp_jpeg_image_scale_t pick_scale = JPEG_IMAGE_SCALE_1_8;
-        esp_err_t err = ESP_FAIL;
+        esp_jpeg_image_scale_t pick_scale = JPEG_IMAGE_SCALE_0;
+        const char *pick_scale_name = "1/1";
+        cfg.out_scale = JPEG_IMAGE_SCALE_0;
+        if (esp_jpeg_get_image_info(&cfg, &pick) != ESP_OK) {
+            ESP_LOGW(TAG, "封面尺寸解析失败（%zu B）", got);
+            heap_caps_free(jpg);
+            continue;
+        }
+        const uint32_t src_width = pick.width;
+        const uint32_t src_height = pick.height;
         for (int i = 0; i < 4; i++) {
             cfg.out_scale = scales[i];
             esp_jpeg_image_output_t inf = {0};
             if (esp_jpeg_get_image_info(&cfg, &inf) != ESP_OK) continue;
-            if (inf.width > 168 || inf.height > 168) continue;
+            uint32_t maxdim = inf.width > inf.height ? inf.width : inf.height;
+            if (maxdim < 168) continue;
             pick = inf;
             pick_scale = scales[i];
-            err = ESP_OK;
+            pick_scale_name = scale_names[i];
             break;
         }
-        if (err != ESP_OK) {
-            cfg.out_scale = JPEG_IMAGE_SCALE_1_8;   /* 超大图兜底 */
-            if (esp_jpeg_get_image_info(&cfg, &pick) != ESP_OK) {
-                ESP_LOGW(TAG, "封面尺寸解析失败（%zu B）", got);
-                heap_caps_free(jpg);
-                continue;
-            }
-            pick_scale = JPEG_IMAGE_SCALE_1_8;
-        }
+        /* 所有档都小于 168 时保留原尺寸，由 LVGL 抗锯齿上采样。 */
         cfg.out_scale = pick_scale;
 
         uint8_t *rgb = heap_caps_malloc(pick.output_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -373,7 +375,7 @@ static void artwork_decode_task(void *arg)
             heap_caps_free(rgb);       /* 解码前最后拦截过期请求 */
             continue;
         }
-        err = esp_jpeg_decode(&cfg, &info);
+        esp_err_t err = esp_jpeg_decode(&cfg, &info);
         heap_caps_free(jpg);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "封面解码失败：%s（%zu B）", esp_err_to_name(err), got);
@@ -398,6 +400,11 @@ static void artwork_decode_task(void *arg)
         }
         artwork_extract_palette(art);
 
+        uint32_t display_maxdim = info.width > info.height ? info.width : info.height;
+        int display_zoom = display_maxdim ? (int)(168 * 256 / display_maxdim) : 256;
+        if (display_zoom > 768) display_zoom = 768;
+        ESP_LOGI(TAG, "封面链路：源 JPEG %ux%u -> 档位 %s -> 解码 %ux%u -> 显示 zoom %d",
+                 src_width, src_height, pick_scale_name, info.width, info.height, display_zoom);
         ESP_LOGI(TAG, "封面解码完成：%ux%u（%zu B RGB565），代表色 #%06lx/#%06lx/#%06lx",
                  info.width, info.height, info.output_len,
                  (unsigned long)art->palette[0], (unsigned long)art->palette[1],
