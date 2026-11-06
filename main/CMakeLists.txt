@@ -5,6 +5,7 @@ idf_component_register(SRCS "wifi_net.c" "main.c" "esp32_s3_szp.c" "font_alipuhu
                             "ui_face.c" "ui_status_arc.c" "ui_screensaver.c" "audio_visual.c"
                             "ui_alert.c" "ui_toast.c" "ui_quick_panel.c" "ui_effects.c" "ui_intent.c"
                             "tone_gen.c" "gesture.c" "audio_out.c" "orientation.c"
+                            "s3_hd_render.c"
                     INCLUDE_DIRS "."
                     # listening.gif、laugh_alt.gif 仍在 assets/fish/ 备用，但不嵌入固件。
                     EMBED_FILES "assets/fish/idle_neutral.gif"

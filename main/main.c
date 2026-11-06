@@ -31,6 +31,13 @@
 #include "audio_out.h"
 #include "airplay_esp32.h"
 #include "orientation.h"
+#include "s3_hd_render.h"
+
+/* P0 渲染内核自检（仅编译期，不产生运行代码）：
+ * 320x240 RGB565 帧缓冲 = 153600 字节，放 PSRAM。 */
+_Static_assert(sizeof(uint16_t) * S3_HD_WIDTH * S3_HD_HEIGHT == 153600,
+               "S3 HD framebuffer must be 153600 bytes");
+_Static_assert(S3_HD_FB_BYTES == 153600, "S3_HD_FB_BYTES must be 153600");
 
 static const char *TAG = "hmi_demo";
 
