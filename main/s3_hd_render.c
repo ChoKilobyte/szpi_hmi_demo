@@ -498,10 +498,15 @@ const char *s3_hd_draw_text_line_vcenter(s3_hd_canvas_t *c, const char *text,
     int drawn = 0;
     bool truncated = false;
 
+    /* 省略号宽度（"..." 三个点的墨迹宽）。启用 ellipsis 时必须预留，
+     * 否则截断判断先于省略号判断成立，"..." 永远画不出来（P0 审计 M1）。 */
+    const int dots_w = 3 * advance - scale;
+    const int limit = (ellipsis && max_px > dots_w) ? max_px - dots_w : max_px;
+
     while (*cursor) {
         const char *next = cursor;
         uint32_t cp = utf8_next(&next);
-        if (max_px > 0 && drawn + glyph_w > max_px) {
+        if (limit > 0 && drawn + glyph_w > limit) {
             truncated = true;
             break;
         }
@@ -511,15 +516,13 @@ const char *s3_hd_draw_text_line_vcenter(s3_hd_canvas_t *c, const char *text,
         cursor = next;
     }
 
-    if (truncated && ellipsis) {
-        /* 剩余空间够画 "..." 时才补，避免半个省略号。 */
-        int need = 3 * advance - scale;
-        if (max_px <= 0 || drawn + need <= max_px) {
-            for (int i = 0; i < 3; i++) {
-                s3_hd_draw_glyph5x7(c, x + drawn + i * advance, text_y, '.', color, scale);
-            }
+    if (truncated && ellipsis && (max_px <= 0 || drawn + dots_w <= max_px)) {
+        for (int i = 0; i < 3; i++) {
+            s3_hd_draw_glyph5x7(c, x + drawn + i * advance, text_y, '.', color, scale);
         }
     }
+    /* 注意：若 limit 小于一个字符宽，本函数不前进（返回原 text 指针），
+     * 调用方必须检测无进展，避免死循环。 */
     return cursor;
 }
 
