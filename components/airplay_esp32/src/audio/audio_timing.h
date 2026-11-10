@@ -8,6 +8,15 @@
 #include "audio_receiver.h"
 #include "audio_stream.h"
 
+/* Target depth of the receiver-side jitter buffer, in microseconds.
+ *
+ * The old default was 2000 us (2 ms), i.e. less than one 8 ms frame: any WiFi
+ * scheduling hiccup drained the buffer and inserted silence.  200 ms absorbs
+ * multi-frame bursts while staying below the ~250 ms that still feels
+ * immediate for a local speaker.  Applied per AirPlay session through
+ * audio_receiver_set_output_latency_us(). */
+#define AUDIO_JITTER_BUFFER_TARGET_US 200000
+
 typedef struct {
   uint32_t output_latency_us;
   uint32_t target_buffer_frames;

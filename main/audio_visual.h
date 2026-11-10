@@ -1,6 +1,7 @@
 #pragma once
 
-/* audio_visual —— 在音频任务内提取输出包络，只向 UI 队列投事件。 */
+/* audio_visual —— 从音频输出提取包络，只向 UI 队列投事件。
+ * AirPlay 路径在音频任务里仅做降采样入队，浮点滤波由低优先级任务完成。 */
 
 #include <stddef.h>
 #include <stdint.h>

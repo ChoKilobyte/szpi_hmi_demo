@@ -10,12 +10,18 @@
 #include "ntp_clock.h"
 #include "ptp_clock.h"
 
-#define DEFAULT_BUFFER_LATENCY_US 2000 // 2ms startup jitter buffer
+#define DEFAULT_BUFFER_LATENCY_US \
+  AUDIO_JITTER_BUFFER_TARGET_US // 200ms startup jitter buffer
 // Additional pipeline latency to account for task scheduling, I2S write
 // blocking, and resampler processing.  Without this, frames pass the
 // timing check "on time" but actually exit the speaker several ms later.
 #define PIPELINE_LATENCY_US 5000 // ~5ms scheduling + write delay
-#define MIN_STARTUP_FRAMES  4
+// Floor for the startup pre-buffer, expressed in frames of the nominal
+// AirPlay frame.  20 x 352 samples at 44100 Hz = 160 ms; with the 200 ms
+// target above, update_timing_targets() computes 26 frames for ALAC.  Kept
+// as a frames constant because the target is a number of frames queued
+// before playout may start, not a maintained setpoint.
+#define MIN_STARTUP_FRAMES  20
 #define LATE_RUN_WATCHDOG_US 2000000 // 长暂停/背压后旧锚点可能永久过期
 
 // Position servo: corrects small standing playout offsets by trimming or
@@ -84,11 +90,12 @@
 #define RT_TIMING_THRESHOLD_US 50000 // 50ms early/late threshold (realtime)
 #endif
 // MAX_CONSECUTIVE_EARLY: safety valve — counts how many consecutive calls to
-// audio_timing_read returned silence because the pending frame was still too
-// early.  Each call corresponds to one DMA period (~46 ms on I2S at 44100 Hz).
-// 50 calls × 46 ms ≈ 2.3 s: long enough that a legitimate pre-buffer of any
-// realistic depth will never hit it, short enough to detect a genuinely stuck
-// or invalid anchor in a few seconds.
+// audio_timing_read returned silence because a NEW pending frame was still too
+// early.  Pending re-checks of the same frame do not count.  The playback
+// loop reads one frame per iteration, so at 352 samples / 44100 Hz each call
+// is ~8 ms; 50 distinct early frames is ~0.4 s.  A legitimate pre-buffer only
+// counts the single frame that becomes pending (the wait is spent re-checking
+// that frame), so this only fires on a genuinely stuck/invalid anchor.
 #define MAX_CONSECUTIVE_EARLY 50
 
 static const char *TAG = "audio_time";
@@ -724,8 +731,9 @@ size_t audio_timing_read(audio_timing_t *timing, audio_buffer_t *buffer,
 
           // If we have had an implausibly long run of early frames the anchor
           // is probably stuck or wrong — give up on it so playback can
-          // continue.  This threshold is high enough (~17 s at 23 ms/frame)
-          // that it never fires during normal pre-buffered-audio scenarios.
+          // continue.  Only distinct new frames count (see the counter above),
+          // so a normal pre-buffer waits on a single pending frame and never
+          // gets here.
           if (timing->consecutive_early_frames > MAX_CONSECUTIVE_EARLY) {
             ESP_LOGW(TAG,
                      "Invalidating stuck anchor: consecutive=%d, early=%lld ms",

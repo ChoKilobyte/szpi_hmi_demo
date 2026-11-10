@@ -16,8 +16,10 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "audio_receiver.h"
+#include "audio_timing.h"
 #include <inttypes.h>
 #include <stdlib.h>
+#include <string.h>
 #ifdef CONFIG_DAC_TAS58XX
 #include "dac_tas58xx.h"
 #endif
@@ -92,6 +94,16 @@ static int64_t diag_last_write_us;
 static volatile uint32_t diag_last_err;         /* 最近一次写错误码 */
 static volatile uint32_t diag_total_frames;     /* 会话累计写入帧 */
 static volatile bool diag_first_write_logged;
+/* Session summary uses its own peaks: audio_output_get_diag(reset_peaks=true)
+ * is called by the per-minute dump, which must not erase the session maxima. */
+static volatile uint32_t diag_sess_max_write_block_us;
+static volatile uint32_t diag_sess_max_loop_gap_us;
+/* Receiver buffer depth sampled once per playback loop (after the first
+ * frame was read), for the end-of-session min/avg line. */
+static volatile uint32_t diag_buffered_min_ms;
+static volatile uint32_t diag_buffered_sum_ms;
+static volatile uint32_t diag_buffered_count;
+static bool diag_summary_logged;
 static uint32_t output_underruns;
 
 void audio_output_get_diag(audio_output_diag_t *out, bool reset_peaks)
@@ -115,7 +127,12 @@ void audio_output_get_diag(audio_output_diag_t *out, bool reset_peaks)
   }
 }
 
-/* 所有 AirPlay PCM/静音写统一经过这里，确保超时、错误和阻塞时间不漏计。 */
+/* 所有 AirPlay PCM/静音写统一经过这里，确保超时、错误和阻塞时间不漏计。
+ *
+ * 超时不再丢弃未写部分：i2s_channel_write() 超时时会返回已经写入的字节数，
+ * 以前调用方直接丢掉剩下的半块，块边界停在波形中途 → 又是一声爆音。这里把
+ * 剩余字节重试 AUDIO_WRITE_RETRIES 次；只有仍然写不进去才放弃，并留下明确的
+ * 错误日志（write_errors / last_err），不再静默。 */
 static esp_err_t output_write_dma(const void *buf, size_t bytes, size_t *written)
 {
   int64_t started_us = esp_timer_get_time();
@@ -124,21 +141,55 @@ static esp_err_t output_write_dma(const void *buf, size_t bytes, size_t *written
     if (loop_gap_us > diag_max_loop_gap_us) {
       diag_max_loop_gap_us = loop_gap_us;
     }
+    if (loop_gap_us > diag_sess_max_loop_gap_us) {
+      diag_sess_max_loop_gap_us = loop_gap_us;
+    }
   }
   diag_last_write_us = started_us;
-  *written = 0;
-  esp_err_t err = i2s_channel_write(tx_handle, buf, bytes, written,
-                                    pdMS_TO_TICKS(100));
+
+  const uint8_t *cursor = (const uint8_t *)buf;
+  size_t done = 0;
+  int retries = 0;
+  esp_err_t err;
+  for (;;) {
+    size_t chunk = 0;
+    err = i2s_channel_write(tx_handle, cursor + done, bytes - done, &chunk,
+                            pdMS_TO_TICKS(AUDIO_WRITE_TIMEOUT_MS));
+    done += chunk;
+    if (err == ESP_OK) {
+      if (done >= bytes) {
+        break;
+      }
+      /* Defensive: ESP_OK with a short count should not happen, but keep
+       * writing the remainder rather than returning a truncated block. */
+    } else if (err == ESP_ERR_TIMEOUT) {
+      diag_write_timeouts++;
+    } else {
+      break; /* hard error (channel disabled/bad args): retrying won't help */
+    }
+    if (done >= bytes) {
+      break;
+    }
+    if (retries++ >= AUDIO_WRITE_RETRIES) {
+      break;
+    }
+  }
+  if (done < bytes && err == ESP_OK) {
+    /* 短写且重试预算耗尽：按失败上报，别让调用方以为整块都进了 DMA。 */
+    err = ESP_ERR_INVALID_SIZE;
+  }
+  *written = done;
+
   uint32_t elapsed_us = (uint32_t)(esp_timer_get_time() - started_us);
   if (elapsed_us > diag_max_write_block_us) {
     diag_max_write_block_us = elapsed_us;
   }
+  if (elapsed_us > diag_sess_max_write_block_us) {
+    diag_sess_max_write_block_us = elapsed_us;
+  }
   if (err != ESP_OK) {
     diag_write_errors++;
     diag_last_err = (uint32_t)err;
-    if (err == ESP_ERR_TIMEOUT) {
-      diag_write_timeouts++;
-    }
   }
   return err;
 }
@@ -178,6 +229,30 @@ static esp_err_t output_dma_reset(const char *reason)
   return ret;
 }
 
+/* 会话结束汇总：计数器在会话开始时清零，这里直接读绝对值（不依赖分钟 dump
+ * 的增量）。max_* 用会话专用的峰值，不会被 get_diag(reset_peaks=true) 抹掉。 */
+static void audio_output_log_session_summary(void)
+{
+  if (diag_summary_logged) {
+    return;
+  }
+  diag_summary_logged = true;
+  uint32_t min_ms =
+      diag_buffered_min_ms == UINT32_MAX ? 0 : diag_buffered_min_ms;
+  uint32_t avg_ms =
+      diag_buffered_count ? diag_buffered_sum_ms / diag_buffered_count : 0;
+  ESP_LOGI(TAG,
+           "session summary: underruns=%u low_buffer_events=%u "
+           "write_timeouts=%u max_loop_gap_us=%u max_write_block_us=%u "
+           "buffered_ms(min/avg)=%u/%u frames=%u",
+           (unsigned)audio_output_get_underruns(),
+           (unsigned)diag_low_buffer_events,
+           (unsigned)diag_write_timeouts,
+           (unsigned)diag_sess_max_loop_gap_us,
+           (unsigned)diag_sess_max_write_block_us, (unsigned)min_ms,
+           (unsigned)avg_ms, (unsigned)diag_total_frames);
+}
+
 static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiver)
 {
   if (playback_lock == NULL) {
@@ -194,6 +269,9 @@ static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiv
       audio_receiver_flush();
       audio_resample_reset();
       output_cursor_reset();
+      /* 若会话先被告警 pause 停写、随后才收到 session end，这里是唯一
+       * 的收尾路径，仍然要留下本会话汇总（log 内部有一次性保护）。 */
+      audio_output_log_session_summary();
     }
     xSemaphoreGive(playback_lock);
     return ESP_OK;
@@ -210,6 +288,12 @@ static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiv
     /* 启动不能清接收缓冲：兜底会话由首个音频包触发，此时锚点和 PCM
      * 已经建立；清掉后 buffered 流可能没有下一次锚点而永久无声。 */
     flush_requested = false;
+    /* 会话级抖动目标：默认 2ms 已被现场证明撑不住 WiFi 抖动。这里再显式设置
+     * 一次，保证即使时序层被重新 init 也按 200ms 起播。 */
+    audio_receiver_set_output_latency_us(AUDIO_JITTER_BUFFER_TARGET_US);
+    ESP_LOGI(TAG, "jitter buffer target=%" PRIu32 " us (requested %u us)",
+             audio_receiver_get_output_latency_us(),
+             (unsigned)AUDIO_JITTER_BUFFER_TARGET_US);
     diag_frames_read = 0;
     diag_bytes_written = 0;
     diag_zero_reads = 0;
@@ -218,6 +302,12 @@ static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiv
     diag_low_buffer_events = 0;
     diag_max_write_block_us = 0;
     diag_max_loop_gap_us = 0;
+    diag_sess_max_write_block_us = 0;
+    diag_sess_max_loop_gap_us = 0;
+    diag_buffered_min_ms = UINT32_MAX;
+    diag_buffered_sum_ms = 0;
+    diag_buffered_count = 0;
+    diag_summary_logged = false;
     diag_last_write_us = 0;
     diag_last_err = 0;
     diag_total_frames = 0;
@@ -244,12 +334,15 @@ static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiv
       xSemaphoreGive(playback_wake);
     }
 
-    /* 写 DMA 使用有限超时，因此正常路径 100ms 内必然确认 idle。
+    /* 单次写最坏 AUDIO_WRITE_TIMEOUT_MS×(AUDIO_WRITE_RETRIES+1) = 300ms，
+     * idle 等待必须覆盖它，否则会把"还在重试"误判成"停不下来"。
      * 超时则绝不再 disable/enable，避免与仍在写的任务形成竞态。 */
     bool idle = true;
     if (playback_events && playback_task_handle) {
-      idle = xEventGroupWaitBits(playback_events, PLAYBACK_IDLE_BIT,
-                                 pdTRUE, pdTRUE, pdMS_TO_TICKS(250)) != 0;
+      const TickType_t idle_wait = pdMS_TO_TICKS(
+          AUDIO_WRITE_TIMEOUT_MS * (AUDIO_WRITE_RETRIES + 1) + 50);
+      idle = xEventGroupWaitBits(playback_events, PLAYBACK_IDLE_BIT, pdTRUE,
+                                 pdTRUE, idle_wait) != 0;
     }
     if (idle && tx_handle) {
       ret = output_dma_reset(flush_receiver ? "session stop" : "pause");
@@ -270,6 +363,10 @@ static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiv
     } else {
       ESP_LOGW(TAG, "playback idle ack timeout; skip DMA reset");
       ret = ESP_ERR_TIMEOUT;
+    }
+    /* 只在确认停写后汇总，否则播放任务可能还在更新计数器。 */
+    if (flush_receiver && idle) {
+      audio_output_log_session_summary();
     }
   }
   xSemaphoreGive(playback_lock);
@@ -457,9 +554,28 @@ static void playback_task(void *arg) {
   size_t written;
   bool low_buffer_active = false;
 
+  /* 欠载/恢复防爆音：AUDIO_FADE_US ≈ 3ms（44.1kHz 下 132 采样）。
+   * last_l/r 是最近一次真正写进 DMA 的采样；欠载时从这个值线性降到 0，
+   * 恢复时第一块真实 PCM 再从 0 线性升到原幅度。 */
+  size_t fade_n = (size_t)(((uint64_t)OUTPUT_RATE * AUDIO_FADE_US) / 1000000ULL);
+  if (fade_n > FRAME_SAMPLES) {
+    fade_n = FRAME_SAMPLES;
+  }
+  if (fade_n < 2) {
+    fade_n = 2;
+  }
+  int16_t last_l = 0;
+  int16_t last_r = 0;
+  bool in_underrun = false;
+
   while (playback_running) {
     if (!playback_active) {
       low_buffer_active = false;
+      in_underrun = false;
+      last_l = 0;
+      last_r = 0;
+      /* 空闲期的间隔不是调度抖动，别让它污染会话 max_loop_gap_us。 */
+      diag_last_write_us = 0;
       /* 空闲期不写 DMA：否则静音会与提示音抢同一个 TX ring。
        * 会话开始时 audio_output_set_active(true) 会给信号量唤醒。 */
       if (playback_events) {
@@ -485,8 +601,22 @@ static void playback_task(void *arg) {
       if (err != ESP_OK) {
         ESP_LOGW(TAG, "flush DMA reset failed: %s", esp_err_to_name(err));
       }
+      /* DMA 清场后队列里没有残留波形，重新从零开始，不要跨 flush 渐隐。 */
+      in_underrun = false;
+      last_l = 0;
+      last_r = 0;
+      /* mute + 等 descriptor + disable/enable 是主动清场，不算调度间隙。 */
+      diag_last_write_us = 0;
     }
     uint32_t buffered_ms = audio_receiver_get_buffer_ms();
+    /* 起播前的 0 不代表欠载，从读到第一帧之后才开始统计 min/avg。 */
+    if (diag_frames_read > 0) {
+      if (buffered_ms < diag_buffered_min_ms) {
+        diag_buffered_min_ms = buffered_ms;
+      }
+      diag_buffered_sum_ms += buffered_ms;
+      diag_buffered_count++;
+    }
     if (buffered_ms < LOW_BUFFER_THRESHOLD_MS) {
       /* 只统计进入低水位的事件，避免空缓冲期间每 8ms 重复计数。 */
       if (!low_buffer_active) {
@@ -508,10 +638,26 @@ static void playback_task(void *arg) {
       }
       apply_volume(play_buf, play_samples * 2);
       apply_channel_mode(play_buf, play_samples);
+      if (in_underrun) {
+        /* 退出欠载：第一块真实 PCM 前 fade_n 个采样 0 → 原幅度。 */
+        size_t n = play_samples < fade_n ? play_samples : fade_n;
+        for (size_t i = 0; i < n; i++) {
+          int32_t g = (int32_t)((i * 32767U) / (n > 1 ? n - 1 : 1));
+          play_buf[2 * i] = (int16_t)(((int32_t)play_buf[2 * i] * g) >> 15);
+          play_buf[2 * i + 1] =
+              (int16_t)(((int32_t)play_buf[2 * i + 1] * g) >> 15);
+        }
+        in_underrun = false;
+      }
       led_audio_feed(play_buf, play_samples);
       esp_err_t werr = output_write_dma(play_buf,
                                         play_samples * 2 * sizeof(int16_t),
                                         &written);
+      size_t frames_written = written / (2U * sizeof(int16_t));
+      if (frames_written > 0) {
+        last_l = play_buf[(frames_written - 1) * 2];
+        last_r = play_buf[(frames_written - 1) * 2 + 1];
+      }
       /* 超时也可能已经写入一部分；无论返回值如何都推进硬件时间轴。 */
       __atomic_add_fetch(&output_submitted_frames,
                          (uint64_t)(written / (2U * sizeof(int16_t))),
@@ -525,10 +671,12 @@ static void playback_task(void *arg) {
                    (unsigned)play_samples, (unsigned)written, (void *)tx_handle);
         }
       } else {
-        /* 超时会丢当前块的未写部分；保留首条错误日志，后续由 audioq 汇总。 */
+        /* 重试后仍未写完：保留首条错误日志，后续由 audioq 汇总。 */
         if (diag_write_errors <= 3) {
-          ESP_LOGE(TAG, "i2s write failed: %s (%d), samples=%u",
-                   esp_err_to_name(werr), werr, (unsigned)play_samples);
+          ESP_LOGE(TAG, "i2s write failed: %s (%d), samples=%u written=%u/%u",
+                   esp_err_to_name(werr), werr, (unsigned)play_samples,
+                   (unsigned)written,
+                   (unsigned)(play_samples * 2 * sizeof(int16_t)));
         }
       }
       taskYIELD();
@@ -537,10 +685,29 @@ static void playback_task(void *arg) {
       // Receiver underflow — output a frame of silence.  Block on the DMA
       // write (bounded timeout) so the write itself paces the loop, instead of a
       // short timeout plus vTaskDelay(1) which produced jittery silence.
+      if (!in_underrun) {
+        /* 进入欠载：上一块已经进了 DMA，无法再改；用最后送达的采样值做
+         * 3ms 线性渐隐块补在它后面，再接纯静音，避免"任意波形 → 0"的阶跃。 */
+        for (size_t i = 0; i < fade_n; i++) {
+          int32_t g = (int32_t)(((fade_n - 1 - i) * 32767U) /
+                                (fade_n > 1 ? fade_n - 1 : 1));
+          silence[2 * i] = (int16_t)(((int32_t)last_l * g) >> 15);
+          silence[2 * i + 1] = (int16_t)(((int32_t)last_r * g) >> 15);
+        }
+        if (fade_n < FRAME_SAMPLES) {
+          memset(silence + fade_n * 2, 0,
+                 (size_t)(FRAME_SAMPLES - fade_n) * 2 * sizeof(int16_t));
+        }
+        in_underrun = true;
+      }
       led_audio_feed(silence, FRAME_SAMPLES);
       (void)output_write_dma(silence,
                              (size_t)FRAME_SAMPLES * 2 * sizeof(int16_t),
                              &written);
+      if (in_underrun) {
+        /* 渐隐只发一次；后续欠载块必须是纯零，否则会反复重放斜坡。 */
+        memset(silence, 0, fade_n * 2 * sizeof(int16_t));
+      }
       __atomic_add_fetch(&output_submitted_frames,
                          (uint64_t)(written / (2U * sizeof(int16_t))),
                          __ATOMIC_RELAXED);

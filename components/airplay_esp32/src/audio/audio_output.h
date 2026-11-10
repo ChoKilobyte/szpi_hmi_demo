@@ -25,6 +25,31 @@
 #define AUDIO_PLAYBACK_TASK_PRIORITY 9
 
 /**
+ * Anti-click ramp around a receiver underrun, in microseconds.
+ *
+ * A hard cut from an arbitrary waveform sample to zero (and back) is a step
+ * edge, audible as a click.  Entering an underrun emits a ~3 ms ramp from the
+ * last delivered sample down to zero; the first real block after recovery is
+ * ramped back up over the same span.  3 ms at 44.1 kHz is 132 samples: long
+ * enough to remove the edge, short enough to read as a mute rather than a
+ * fade.
+ */
+#define AUDIO_FADE_US 3000
+
+/**
+ * I2S writer timeout and retry budget.
+ *
+ * i2s_channel_write() returns ESP_ERR_TIMEOUT with a partial byte count when
+ * the DMA ring stays full for the whole timeout.  Dropping the unwritten tail
+ * truncates the block mid-waveform, which is itself a click, so the writer
+ * retries the remainder instead of discarding it.  Two retries bound the
+ * worst case at ~300 ms; that is already a pathological DMA stall, but
+ * finishing the block still beats a guaranteed truncation click.
+ */
+#define AUDIO_WRITE_TIMEOUT_MS 100
+#define AUDIO_WRITE_RETRIES 2
+
+/**
  * Output channel mode. LEFT/RIGHT route the chosen source channel to both
  * speakers; MONO plays the (L+R)/2 downmix on both speakers; STEREO (default)
  * plays the normal left/right mix.
