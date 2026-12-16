@@ -42,10 +42,23 @@
 
 static int sx(int xoff, int x) { return x + xoff; }
 
+/* 动态层按 bbox 跳过裁剪区外的元素：脏区只重绘相交部分，避免小块更新仍
+ * 扫完整页（尤其莲纹/文字/按钮的逐像素循环）。 */
+static bool clip_hits(const s3_hd_canvas_t *c, int x, int y, int w, int h)
+{
+    if (!c->clip_on) {
+        return true;
+    }
+    return x < c->clip_x1 && x + w > c->clip_x0 &&
+           y < c->clip_y1 && y + h > c->clip_y0;
+}
+
 static void fmt_mmss(char *buf, size_t len, int sec)
 {
     if (sec < 0) sec = 0;
-    snprintf(buf, len, "%02d:%02d", sec / 60, sec % 60);
+    int min = sec / 60;
+    if (min > 99) min = 99;   /* 目标缓冲 8B，限制到 99:59 避免 -O2 截断告警 */
+    snprintf(buf, len, "%02d:%02d", min, sec % 60);
 }
 
 static void draw_pill(s3_hd_canvas_t *c, int right, int y, const char *text,
@@ -62,8 +75,10 @@ static void draw_pill(s3_hd_canvas_t *c, int right, int y, const char *text,
     qh_text(c, &ui_font_8_medium, text, x + 17, y + 4, QH_BLUE_DEEP, 240, 0);
 }
 
-static void draw_header(s3_hd_canvas_t *c, int xoff, const char *kicker,
-                        const char *title, const char *pill, uint16_t dot_color)
+/* 题签分两层：静态白瓷卡/返回键/标题/回纹带只画进背景帧缓冲；右侧状态丸
+ * 随音乐/米家/自动亮度状态变化，留给动态层。 */
+static void draw_header_bg(s3_hd_canvas_t *c, int xoff,
+                           const char *kicker, const char *title)
 {
     int hx = sx(xoff, HDR_X);
     qh_card(c, hx, HDR_Y, HDR_W, HDR_H, 20, true, true);
@@ -82,30 +97,24 @@ static void draw_header(s3_hd_canvas_t *c, int xoff, const char *kicker,
     qh_text(c, &ui_font_8_medium, kicker, hx + 64, HDR_Y + 9, QH_INK3, 235, 1);
     qh_text(c, &ui_font_18_black, title, hx + 63, HDR_Y + 18, QH_BLUE_DEEP, 255, 1);
 
-    draw_pill(c, hx + HDR_W - 11, HDR_Y + 13, pill, dot_color);
-
     qh_meander_band(c, hx + 14, HDR_Y + 40, HDR_W - 28, 5, 48);
+}
+
+static void draw_header_fg(s3_hd_canvas_t *c, int xoff, const char *pill,
+                           uint16_t dot_color)
+{
+    int hx = sx(xoff, HDR_X);
+    if (!clip_hits(c, hx + HDR_W - 140, HDR_Y + 10, 140, 28)) {
+        return;
+    }
+    draw_pill(c, hx + HDR_W - 11, HDR_Y + 13, pill, dot_color);
 }
 
 /* -------------------------------- 音乐页 -------------------------------- */
 
-static void render_music(s3_hd_canvas_t *c, const ui_qh_state_t *st, int xoff)
+static void render_music_bg(s3_hd_canvas_t *c, int xoff)
 {
-    const char *pill = "待连接";
-    uint16_t dot = QH_INK4;
-    if (st->airplay_active) {
-        if (st->playing) {
-            pill = "播放中";
-            dot = QH_GREEN;
-        } else if (st->track[0] == '\0' && st->dur_sec <= 0) {
-            pill = "连接中";
-            dot = QH_AMBER;
-        } else {
-            pill = "已暂停";
-            dot = QH_INK4;
-        }
-    }
-    draw_header(c, xoff, "AIRPLAY · 青花乐府", "音乐", pill, dot);
+    draw_header_bg(c, xoff, "AIRPLAY · 青花乐府", "音乐");
 
     int ax = sx(xoff, MUSIC_ALBUM_X);
     int ay = MUSIC_ALBUM_Y;
@@ -124,7 +133,40 @@ static void render_music(s3_hd_canvas_t *c, const ui_qh_state_t *st, int xoff)
     qh_text_center(c, &ui_font_8_medium, "青花 · NOW PLAYING",
                    ax + 60, ay + 100, QH_BLUE, 180, 0);
 
-    if (!st->airplay_active) {
+    int tx = sx(xoff, MUSIC_TRACK_X);
+    int ty = MUSIC_TRACK_Y;
+    qh_card(c, tx, ty, MUSIC_TRACK_W, MUSIC_TRACK_H, 16, true, true);
+    qh_cloud_divider(c, tx + 8, ty + 45, 160, 155);
+    s3_hd_fill_round_rect(c, tx + 8, ty + 56, 160, 3, 1, QH_TRACK);
+
+    int vx = sx(xoff, MUSIC_VOL_X);
+    int vy = MUSIC_VOL_Y;
+    qh_card(c, vx, vy, MUSIC_VOL_W, MUSIC_VOL_H, 16, true, true);
+    qh_icon_speaker(c, vx + 12, vy + 13, 14, QH_BLUE, 230);
+}
+
+static void render_music_fg(s3_hd_canvas_t *c, const ui_qh_state_t *st, int xoff)
+{
+    const char *pill = "待连接";
+    uint16_t dot = QH_INK4;
+    if (st->airplay_active) {
+        if (st->playing) {
+            pill = "播放中";
+            dot = QH_GREEN;
+        } else if (st->track[0] == '\0' && st->dur_sec <= 0) {
+            pill = "连接中";
+            dot = QH_AMBER;
+        } else {
+            pill = "已暂停";
+            dot = QH_INK4;
+        }
+    }
+    draw_header_fg(c, xoff, pill, dot);
+
+    int ax = sx(xoff, MUSIC_ALBUM_X);
+    int ay = MUSIC_ALBUM_Y;
+    int px = ax + 3, py = ay + 3;
+    if (!st->airplay_active && clip_hits(c, px, py, 114, 114)) {
         s3_hd_blend_round_rect(c, px, py, 114, 114, 13, 247, 245, 240, 236);
         qh_text_center(c, &ui_font_8_medium, "AIRPLAY", ax + 60, ay + 49, QH_INK3, 240, 1);
         qh_text_center(c, &ui_font_10_medium, "待连接", ax + 60, ay + 61, QH_BLUE_DEEP, 255, 0);
@@ -132,75 +174,77 @@ static void render_music(s3_hd_canvas_t *c, const ui_qh_state_t *st, int xoff)
 
     int tx = sx(xoff, MUSIC_TRACK_X);
     int ty = MUSIC_TRACK_Y;
-    qh_card(c, tx, ty, MUSIC_TRACK_W, MUSIC_TRACK_H, 16, true, true);
-
-    const char *title = st->airplay_active
-                            ? (st->track[0] ? st->track
-                                            : (st->dur_sec > 0 ? "未命名曲目" : "正在连接…"))
-                            : "未连接";
-    const char *artist = st->airplay_active
-                             ? (st->artist[0] ? st->artist : "AirPlay")
-                             : "在 iPhone 上选择 AirPlay";
-    qh_text_dynamic(c, title, tx + 8, ty + 6, 160, QH_INK, 255, 18);
-    qh_text_dynamic(c, artist, tx + 8, ty + 31, 160, QH_INK2, 255, 10);
-    qh_cloud_divider(c, tx + 8, ty + 45, 160, 155);
+    if (clip_hits(c, tx + 8, ty + 6, 160, 18)) {
+        const char *title = st->airplay_active
+                                ? (st->track[0] ? st->track
+                                                : (st->dur_sec > 0 ? "未命名曲目" : "正在连接…"))
+                                : "未连接";
+        qh_text_dynamic(c, title, tx + 8, ty + 6, 160, QH_INK, 255, 18);
+    }
+    if (clip_hits(c, tx + 8, ty + 31, 160, 12)) {
+        const char *artist = st->airplay_active
+                                 ? (st->artist[0] ? st->artist : "AirPlay")
+                                 : "在 iPhone 上选择 AirPlay";
+        qh_text_dynamic(c, artist, tx + 8, ty + 31, 160, QH_INK2, 255, 10);
+    }
 
     int pos = st->pos_sec;
     if (pos < 0) pos = 0;
     if (st->dur_sec > 0 && pos > st->dur_sec) pos = st->dur_sec;
-    s3_hd_fill_round_rect(c, tx + 8, ty + 56, 160, 3, 1, QH_TRACK);
-    if (st->airplay_active && st->dur_sec > 0 && pos > 0) {
+    if (st->airplay_active && st->dur_sec > 0 && pos > 0 &&
+        clip_hits(c, tx + 8, ty + 56, 160, 3)) {
         int fill = 160 * pos / st->dur_sec;
         if (fill > 0) {
             s3_hd_fill_round_rect(c, tx + 8, ty + 56, fill, 3, 1, QH_BLUE);
         }
     }
-    char cur[8] = "--:--";
-    char total[8] = "--:--";
-    if (st->airplay_active) {
-        fmt_mmss(cur, sizeof(cur), pos);
-        if (st->dur_sec > 0) fmt_mmss(total, sizeof(total), st->dur_sec);
+    if (clip_hits(c, tx + 8, ty + 61, 160, 12)) {
+        char cur[8] = "--:--";
+        char total[8] = "--:--";
+        if (st->airplay_active) {
+            fmt_mmss(cur, sizeof(cur), pos);
+            if (st->dur_sec > 0) fmt_mmss(total, sizeof(total), st->dur_sec);
+        }
+        qh_text(c, &ui_font_8_medium, cur, tx + 8, ty + 61, QH_INK2, 245, 0);
+        qh_text_right(c, &ui_font_8_medium, total, tx + 168, ty + 61, QH_INK2, 245, 0);
     }
-    qh_text(c, &ui_font_8_medium, cur, tx + 8, ty + 61, QH_INK2, 245, 0);
-    qh_text_right(c, &ui_font_8_medium, total, tx + 168, ty + 61, QH_INK2, 245, 0);
 
     bool enabled = st->airplay_active;
     int by = ty + 72;
     int bx0 = tx + 20;
-    for (int i = 0; i < 3; i++) {
-        int cx = bx0 + 20 + i * 48;
-        if (i == 1) {
-            uint16_t bg = enabled ? QH_BLUE : QH_TRACK;
-            s3_hd_blend_ellipse(c, cx, by + 20, 20, 20, 34, 85, 164, enabled ? 55 : 12);
-            s3_hd_fill_ellipse(c, cx, by + 20, 20, 20, bg);
-            if (enabled) {
-                s3_hd_blend_ellipse(c, cx - 5, by + 13, 8, 6, 255, 255, 255, 34);
+    if (clip_hits(c, tx + 16, by, 152, 42)) {
+        for (int i = 0; i < 3; i++) {
+            int cx = bx0 + 20 + i * 48;
+            if (i == 1) {
+                uint16_t bg = enabled ? QH_BLUE : QH_TRACK;
+                s3_hd_blend_ellipse(c, cx, by + 20, 20, 20, 34, 85, 164, enabled ? 55 : 12);
+                s3_hd_fill_ellipse(c, cx, by + 20, 20, 20, bg);
+                if (enabled) {
+                    s3_hd_blend_ellipse(c, cx - 5, by + 13, 8, 6, 255, 255, 255, 34);
+                }
             }
+            uint16_t ic = enabled ? (i == 1 ? QH_WHITE : QH_BLUE_DEEP) : QH_INK4;
+            uint8_t ia = enabled ? (i == 1 ? 255 : 235) : 92;
+            qh_icon_transport(c, cx, by + 20, i, st->playing, ic, ia);
         }
-        uint16_t ic = enabled ? (i == 1 ? QH_WHITE : QH_BLUE_DEEP) : QH_INK4;
-        uint8_t ia = enabled ? (i == 1 ? 255 : 235) : 92;
-        qh_icon_transport(c, cx, by + 20, i, st->playing, ic, ia);
     }
 
     int vx = sx(xoff, MUSIC_VOL_X);
     int vy = MUSIC_VOL_Y;
-    qh_card(c, vx, vy, MUSIC_VOL_W, MUSIC_VOL_H, 16, true, true);
-    qh_icon_speaker(c, vx + 12, vy + 13, 14, QH_BLUE, 230);
-    qh_slider(c, vx + 36, vy, 224, st->volume, false,
-              st->dragging == 2);
-    char vol[8];
-    snprintf(vol, sizeof(vol), "%d%%", st->volume);
-    qh_text_right(c, &ui_font_8_medium, vol, vx + 292, vy + 12, QH_INK, 245, 0);
+    if (clip_hits(c, vx + 8, vy, 296, 40)) {
+        qh_slider(c, vx + 36, vy, 224, st->volume, false,
+                  st->dragging == 2);
+        char vol[8];
+        snprintf(vol, sizeof(vol), "%d%%", st->volume);
+        qh_text_right(c, &ui_font_8_medium, vol, vx + 292, vy + 12, QH_INK, 245, 0);
+    }
 }
 
 /* ------------------------------ 快捷控制页 ------------------------------ */
 
-static void render_quick(s3_hd_canvas_t *c, const ui_qh_state_t *st, int xoff)
+static void render_quick_bg(s3_hd_canvas_t *c, int xoff)
 {
-    const char *pill = !st->auto_available ? "自动 不可用"
-                      : (st->auto_on ? "自动 开" : "自动 关");
-    uint16_t dot = (st->auto_available && st->auto_on) ? QH_BLUE : QH_INK4;
-    draw_header(c, xoff, "QUICK CONTROL · 本机", "快捷控制", pill, dot);
+    draw_header_bg(c, xoff, "QUICK CONTROL · 本机", "快捷控制");
 
     int bx = sx(xoff, QUICK_BRIGHT_X);
     int by = QUICK_BRIGHT_Y;
@@ -208,30 +252,52 @@ static void render_quick(s3_hd_canvas_t *c, const ui_qh_state_t *st, int xoff)
 
     qh_icon_sun(c, bx + 12, by + 16, 16, QH_BLUE, 235);
     qh_text(c, &ui_font_8_medium, "亮度", bx + 36, by + 5, QH_INK3, 240, 1);
-    char val[16];
-    snprintf(val, sizeof(val), "%d%%", st->brightness);
-    qh_text(c, &ui_font_18_black, val, bx + 36, by + 15, QH_INK, 255, 0);
-    qh_text_ellipsis(c, &ui_font_8_medium, st->ambient, bx + 88, by + 21, 110,
-                     QH_INK3, 235, 0);
-
-    qh_text_right(c, &ui_font_8_medium, "自动亮度", bx + 244, by + 12,
-                  st->auto_available ? QH_INK2 : QH_INK3, 235, 0);
-    qh_switch(c, bx + 252, by + 14, st->auto_on,
-              st->auto_available ? 255 : 97);
-
     qh_cloud_divider(c, bx + 12, by + 41, 280, 150);
-    qh_slider(c, bx + 12, by + 48, 280, st->brightness, st->auto_on,
-              st->dragging == 1);
 
     int vx = sx(xoff, QUICK_VOL_X);
     int vy = QUICK_VOL_Y;
     qh_card(c, vx, vy, QUICK_VOL_W, QUICK_VOL_H, 16, true, true);
     qh_icon_speaker(c, vx + 12, vy + 9, 14, QH_BLUE, 230);
     qh_text(c, &ui_font_10_medium, "音量", vx + 34, vy + 7, QH_INK2, 255, 0);
-    char vol[8];
-    snprintf(vol, sizeof(vol), "%d%%", st->volume);
-    qh_text_right(c, &ui_font_10_medium, vol, vx + 292, vy + 5, QH_INK, 255, 0);
-    qh_slider(c, vx + 12, vy + 24, 280, st->volume, false, st->dragging == 2);
+}
+
+static void render_quick_fg(s3_hd_canvas_t *c, const ui_qh_state_t *st, int xoff)
+{
+    const char *pill = !st->auto_available ? "自动 不可用"
+                      : (st->auto_on ? "自动 开" : "自动 关");
+    uint16_t dot = (st->auto_available && st->auto_on) ? QH_BLUE : QH_INK4;
+    draw_header_fg(c, xoff, pill, dot);
+
+    int bx = sx(xoff, QUICK_BRIGHT_X);
+    int by = QUICK_BRIGHT_Y;
+    if (clip_hits(c, bx + 12, by + 5, 290, 40)) {
+        char val[16];
+        snprintf(val, sizeof(val), "%d%%", st->brightness);
+        qh_text(c, &ui_font_18_black, val, bx + 36, by + 15, QH_INK, 255, 0);
+        qh_text_ellipsis(c, &ui_font_8_medium, st->ambient, bx + 88, by + 21, 110,
+                         QH_INK3, 235, 0);
+
+        qh_text_right(c, &ui_font_8_medium, "自动亮度", bx + 244, by + 12,
+                      st->auto_available ? QH_INK2 : QH_INK3, 235, 0);
+        qh_switch(c, bx + 252, by + 14, st->auto_on,
+                  st->auto_available ? 255 : 97);
+    }
+
+    if (clip_hits(c, bx + 12, by + 48, 280, 45)) {
+        qh_slider(c, bx + 12, by + 48, 280, st->brightness, st->auto_on,
+                  st->dragging == 1);
+    }
+
+    int vx = sx(xoff, QUICK_VOL_X);
+    int vy = QUICK_VOL_Y;
+    if (clip_hits(c, vx + 34, vy + 5, 260, 12)) {
+        char vol[8];
+        snprintf(vol, sizeof(vol), "%d%%", st->volume);
+        qh_text_right(c, &ui_font_10_medium, vol, vx + 292, vy + 5, QH_INK, 255, 0);
+    }
+    if (clip_hits(c, vx + 12, vy + 24, 280, 40)) {
+        qh_slider(c, vx + 12, vy + 24, 280, st->volume, false, st->dragging == 2);
+    }
 }
 
 /* ------------------------------ 米家设备页 ------------------------------ */
@@ -271,7 +337,16 @@ static void row_status(const ui_qh_state_t *st, const ui_qh_device_t *d,
     }
 }
 
-static void render_mijia(s3_hd_canvas_t *c, const ui_qh_state_t *st, int xoff)
+static void render_mijia_bg(s3_hd_canvas_t *c, int xoff, int rows)
+{
+    draw_header_bg(c, xoff, "MIJIA HOME · 米家桥", "米家设备");
+
+    int lx = sx(xoff, MIJIA_LIST_X);
+    int list_h = rows > 0 ? (12 + rows * MIJIA_ROW_H) : 64;
+    qh_card(c, lx, MIJIA_LIST_Y, MIJIA_LIST_W, list_h, 16, true, true);
+}
+
+static void render_mijia_fg(s3_hd_canvas_t *c, const ui_qh_state_t *st, int xoff)
 {
     char pill[24];
     uint16_t dot;
@@ -282,34 +357,39 @@ static void render_mijia(s3_hd_canvas_t *c, const ui_qh_state_t *st, int xoff)
         snprintf(pill, sizeof(pill), "%d 在线", st->rows);
         dot = st->rows > 0 ? QH_GREEN : QH_INK4;
     }
-    draw_header(c, xoff, "MIJIA HOME · 米家桥", "米家设备", pill, dot);
+    draw_header_fg(c, xoff, pill, dot);
 
     int lx = sx(xoff, MIJIA_LIST_X);
-    char summary[48];
-    age_text(st, summary, sizeof(summary));
+    if (clip_hits(c, lx, MIJIA_SUM_Y, 304, 20)) {
+        char summary[48];
+        age_text(st, summary, sizeof(summary));
 
-    uint16_t sdot = st->stale ? QH_AMBER : (st->rows > 0 ? QH_GREEN : QH_INK4);
-    uint16_t stext = st->stale ? QH_AMBER : QH_INK2;
-    qh_dot(c, sx(xoff, 10), MIJIA_SUM_Y + 8, 5, sdot, 255);
-    qh_text(c, &ui_font_8_medium, summary, sx(xoff, 20), MIJIA_SUM_Y + 2,
-            stext, 245, 0);
-    char count[24];
-    snprintf(count, sizeof(count), "共 %d 台", st->rows);
-    qh_text_right(c, &ui_font_8_medium, count, sx(xoff, 312), MIJIA_SUM_Y + 2,
-                  QH_INK3, 235, 0);
+        uint16_t sdot = st->stale ? QH_AMBER : (st->rows > 0 ? QH_GREEN : QH_INK4);
+        uint16_t stext = st->stale ? QH_AMBER : QH_INK2;
+        qh_dot(c, sx(xoff, 10), MIJIA_SUM_Y + 8, 5, sdot, 255);
+        qh_text(c, &ui_font_8_medium, summary, sx(xoff, 20), MIJIA_SUM_Y + 2,
+                stext, 245, 0);
+        char count[24];
+        snprintf(count, sizeof(count), "共 %d 台", st->rows);
+        qh_text_right(c, &ui_font_8_medium, count, sx(xoff, 312), MIJIA_SUM_Y + 2,
+                      QH_INK3, 235, 0);
+    }
 
     int list_h = st->rows > 0 ? (12 + st->rows * MIJIA_ROW_H) : 64;
-    qh_card(c, lx, MIJIA_LIST_Y, MIJIA_LIST_W, list_h, 16, true, true);
-
     if (st->rows == 0) {
-        qh_text_center(c, &ui_font_10_medium, "暂无可控设备", lx + 152,
-                       MIJIA_LIST_Y + 24, QH_INK3, 235, 0);
+        if (clip_hits(c, lx, MIJIA_LIST_Y, 304, list_h)) {
+            qh_text_center(c, &ui_font_10_medium, "暂无可控设备", lx + 152,
+                           MIJIA_LIST_Y + 24, QH_INK3, 235, 0);
+        }
         return;
     }
 
     for (int i = 0; i < st->rows; i++) {
-        const ui_qh_device_t *d = &st->dev[i];
         int ry = MIJIA_LIST_Y + 6 + i * MIJIA_ROW_H;
+        if (!clip_hits(c, lx + 8, ry, 300, 38)) {
+            continue;
+        }
+        const ui_qh_device_t *d = &st->dev[i];
         if (i > 0) {
             s3_hd_blend_rect(c, lx + 34, ry, 260, 1, QH_BLUE_R, QH_BLUE_G, QH_BLUE_B, 32);
         }
@@ -337,27 +417,55 @@ static void render_mijia(s3_hd_canvas_t *c, const ui_qh_state_t *st, int xoff)
     if (st->stale) {
         int bx = lx + 270;
         int by = MIJIA_LIST_Y + list_h - 16;
-        s3_hd_fill_round_rect(c, bx, by, 28, 14, 3, QH_BG);
-        qh_stroke_round(c, bx, by, 28, 14, 3, QH_AMBER, 190);
-        qh_text_center(c, &ui_font_8_medium, "只读", bx + 14, by + 2, QH_AMBER, 245, 0);
+        if (clip_hits(c, bx, by, 28, 14)) {
+            s3_hd_fill_round_rect(c, bx, by, 28, 14, 3, QH_BG);
+            qh_stroke_round(c, bx, by, 28, 14, 3, QH_AMBER, 190);
+            qh_text_center(c, &ui_font_8_medium, "只读", bx + 14, by + 2, QH_AMBER, 245, 0);
+        }
     }
 }
 
 /* ------------------------------- 对外接口 ------------------------------- */
 
-void ui_qh_pages_render(s3_hd_canvas_t *c, ui_qh_page_t page,
-                        const ui_qh_state_t *st, int xoff)
+void ui_qh_pages_render_bg(s3_hd_canvas_t *c, ui_qh_page_t page,
+                           int rows, int xoff)
 {
-    if (c == NULL || st == NULL || page <= UI_QH_PAGE_HOME || page >= UI_QH_PAGE_COUNT) {
+    if (c == NULL || page <= UI_QH_PAGE_HOME || page >= UI_QH_PAGE_COUNT) {
         return;
     }
     s3_hd_fill_rect(c, xoff, 0, PAGE_W, PAGE_H, QH_BG);
     switch (page) {
-    case UI_QH_PAGE_MUSIC: render_music(c, st, xoff); break;
-    case UI_QH_PAGE_QUICK: render_quick(c, st, xoff); break;
-    case UI_QH_PAGE_MIJIA: render_mijia(c, st, xoff); break;
+    case UI_QH_PAGE_MUSIC: render_music_bg(c, xoff); break;
+    case UI_QH_PAGE_QUICK: render_quick_bg(c, xoff); break;
+    case UI_QH_PAGE_MIJIA: render_mijia_bg(c, xoff, rows); break;
     default: break;
     }
+}
+
+void ui_qh_pages_render_fg(s3_hd_canvas_t *c, ui_qh_page_t page,
+                           const ui_qh_state_t *st, int xoff)
+{
+    if (c == NULL || st == NULL || page <= UI_QH_PAGE_HOME ||
+        page >= UI_QH_PAGE_COUNT) {
+        return;
+    }
+    switch (page) {
+    case UI_QH_PAGE_MUSIC: render_music_fg(c, st, xoff); break;
+    case UI_QH_PAGE_QUICK: render_quick_fg(c, st, xoff); break;
+    case UI_QH_PAGE_MIJIA: render_mijia_fg(c, st, xoff); break;
+    default: break;
+    }
+}
+
+void ui_qh_pages_render(s3_hd_canvas_t *c, ui_qh_page_t page,
+                        const ui_qh_state_t *st, int xoff)
+{
+    if (c == NULL || st == NULL || page <= UI_QH_PAGE_HOME ||
+        page >= UI_QH_PAGE_COUNT) {
+        return;
+    }
+    ui_qh_pages_render_bg(c, page, st->rows, xoff);
+    ui_qh_pages_render_fg(c, page, st, xoff);
 }
 
 ui_qh_hit_t ui_qh_pages_hit(ui_qh_page_t page, int x, int y)

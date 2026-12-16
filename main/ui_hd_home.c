@@ -118,6 +118,28 @@ typedef enum {
 static uint16_t *s_fb;
 static uint8_t *s_pet_idx;
 static s3_hd_canvas_t s_c;
+
+/* 静态层缓存：青花瓷纹样（回纹/云纹/莲纹/阴影/卡片框）只画一次，
+ * 每次脏区刷新先贴回对应背景，再只画动态元素。两张都在 PSRAM。 */
+static uint16_t *s_bg;
+static uint16_t *s_card_bg;
+static ui_qh_page_t s_bg_page;
+static int s_bg_rows;
+static bool s_card_bg_ready;
+
+typedef enum {
+    LAYER_FULL = 0,
+    LAYER_STATIC,
+    LAYER_DYNAMIC,
+} render_layer_t;
+static render_layer_t s_layer = LAYER_FULL;
+#define LAYER_HAS_STATIC()  (s_layer != LAYER_DYNAMIC)
+#define LAYER_HAS_DYNAMIC() (s_layer != LAYER_STATIC)
+
+/* 宠物 P4I 帧：同一帧只解压一次，呼吸缩放只重采样已解码索引。 */
+static s3_hd_p4i_info_t s_pet_info;
+static const uint8_t *s_pet_decoded_data;
+static bool s_pet_decoded_ok;
 static lv_img_dsc_t s_dsc;
 static lv_obj_t *s_img;
 static lv_obj_t *s_touch;
@@ -213,6 +235,24 @@ static int s_drag_dx;
 static inline int32_t tick_elapsed(uint32_t now, uint32_t then)
 {
     return (int32_t)(now - then);
+}
+
+/* 显式截断 + 终止符：替换 strncpy，避免 -O2 的 stringop-truncation 告警。 */
+static void copy_str(char *dst, size_t cap, const char *src)
+{
+    if (dst == NULL || cap == 0) {
+        return;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
 }
 
 static uint16_t lerp565(uint16_t a, uint16_t b, int t, int total)
@@ -485,8 +525,15 @@ static void draw_pet(uint32_t now)
         s_pet_frame = 0;
     }
     const ui_pet_frame_t *frame = &frames[s_pet_frame];
-    if (!s3_hd_draw_p4i(&s_c, frame->data, frame->size, s_pet_idx, PET_IDX_BYTES,
-                        x, y, w, h)) {
+    if (s_pet_decoded_data != frame->data) {
+        s_pet_decoded_ok =
+            s3_hd_p4i_info(frame->data, frame->size, &s_pet_info) &&
+            s3_hd_p4i_decode(frame->data, frame->size, s_pet_idx, PET_IDX_BYTES);
+        s_pet_decoded_data = s_pet_decoded_ok ? frame->data : NULL;
+    }
+    if (s_pet_decoded_ok) {
+        s3_hd_draw_p4i_prepared(&s_c, &s_pet_info, s_pet_idx, x, y, w, h);
+    } else {
         static bool logged;
         if (!logged) {
             ESP_LOGW(TAG, "pet frame decode failed");
@@ -526,9 +573,14 @@ static void draw_capsule(void)
     const int y = 201;
     const int w = 116;
     const int h = 22;
-    s3_hd_blend_round_rect(&s_c, x, y, w, h, h / 2, 126, 159, 203, 34);
-    stroke_round_rect_color(x, y, w, h, h / 2, QH_BLUE_LIGHT, 70);
-    stroke_round_rect_color(x + 1, y + 1, w - 2, h - 2, h / 2 - 1, COL_WHITE, 24);
+    if (LAYER_HAS_STATIC()) {
+        s3_hd_blend_round_rect(&s_c, x, y, w, h, h / 2, 126, 159, 203, 34);
+        stroke_round_rect_color(x, y, w, h, h / 2, QH_BLUE_LIGHT, 70);
+        stroke_round_rect_color(x + 1, y + 1, w - 2, h - 2, h / 2 - 1, COL_WHITE, 24);
+    }
+    if (!LAYER_HAS_DYNAMIC() || !clip_hits(x, y, w, h)) {
+        return;
+    }
 
     const char *text = capsule_text();
     int tw = text_width(&ui_font_10_medium, text, 0);
@@ -551,41 +603,49 @@ static void draw_hero(uint32_t now)
     if (!clip_hits(HERO_X - 3, HERO_Y - 2, HERO_W + 6, HERO_H + 6)) {
         return;
     }
-    /* 4px 白瓷包边 + 四角莲纹，把黑底宠物帧融进青花体系。 */
-    qh_card(&s_c, HERO_X, HERO_Y, HERO_W, HERO_H, HERO_R, true, false);
+    if (LAYER_HAS_STATIC()) {
+        /* 4px 白瓷包边 + 四角莲纹，把黑底宠物帧融进青花体系。 */
+        qh_card(&s_c, HERO_X, HERO_Y, HERO_W, HERO_H, HERO_R, true, false);
 
-    const int ix = HERO_X + 4;
-    const int iy = HERO_Y + 4;
-    const int iw = HERO_W - 8;
-    const int ih = HERO_H - 8;
-    fill_round_gradient(ix, iy, iw, ih, 16, ih * 30 / 100, 0x10C5, 0x0000);
-    stroke_round_rect_color(ix, iy, iw, ih, 16, QH_BLUE_LIGHT, 62);
-    s3_hd_blend_ellipse(&s_c, ix + iw / 2, iy + ih * 48 / 100, 62, 76,
-                        126, 159, 203, 20);
-    /* 角饰画在黑底之上，白瓷包边与黑卡之间保留一圈青花线。 */
-    qh_corner(&s_c, HERO_X + 3, HERO_Y + 3, 12, 0, 150);
-    qh_corner(&s_c, HERO_X + HERO_W - 15, HERO_Y + 3, 12, 1, 150);
-    qh_corner(&s_c, HERO_X + HERO_W - 15, HERO_Y + HERO_H - 15, 12, 2, 150);
-    qh_corner(&s_c, HERO_X + 3, HERO_Y + HERO_H - 15, 12, 3, 150);
+        const int ix = HERO_X + 4;
+        const int iy = HERO_Y + 4;
+        const int iw = HERO_W - 8;
+        const int ih = HERO_H - 8;
+        fill_round_gradient(ix, iy, iw, ih, 16, ih * 30 / 100, 0x10C5, 0x0000);
+        stroke_round_rect_color(ix, iy, iw, ih, 16, QH_BLUE_LIGHT, 62);
+        s3_hd_blend_ellipse(&s_c, ix + iw / 2, iy + ih * 48 / 100, 62, 76,
+                            126, 159, 203, 20);
+        /* 角饰画在黑底之上，白瓷包边与黑卡之间保留一圈青花线。 */
+        qh_corner(&s_c, HERO_X + 3, HERO_Y + 3, 12, 0, 150);
+        qh_corner(&s_c, HERO_X + HERO_W - 15, HERO_Y + 3, 12, 1, 150);
+        qh_corner(&s_c, HERO_X + HERO_W - 15, HERO_Y + HERO_H - 15, 12, 2, 150);
+        qh_corner(&s_c, HERO_X + 3, HERO_Y + HERO_H - 15, 12, 3, 150);
 
-    /* 眉标 / 名称 / 等级 / 状态行 */
-    draw_text_tracked(&ui_font_8_medium, "XIAOAN", 20, 17, QH_BLUE_LIGHT, 205, 1);
-    draw_text(&ui_font_18_black, "小安", 20, 25, COL_WHITE, 255);
+        /* 眉标 / 名称 / 等级 */
+        draw_text_tracked(&ui_font_8_medium, "XIAOAN", 20, 17, QH_BLUE_LIGHT, 205, 1);
+        draw_text(&ui_font_18_black, "小安", 20, 25, COL_WHITE, 255);
 
-    s3_hd_blend_round_rect(&s_c, 99, 29, 38, 16, 5, 126, 159, 203, 38);
-    stroke_round_rect_color(99, 29, 38, 16, 5, QH_BLUE_LIGHT, 56);
-    draw_text_center(&ui_font_8_medium, "Lv.12", 118, 33, QH_BLUE_LIGHT, 235);
+        s3_hd_blend_round_rect(&s_c, 99, 29, 38, 16, 5, 126, 159, 203, 38);
+        stroke_round_rect_color(99, 29, 38, 16, 5, QH_BLUE_LIGHT, 56);
+        draw_text_center(&ui_font_8_medium, "Lv.12", 118, 33, QH_BLUE_LIGHT, 235);
+    }
 
-    uint16_t dot_color = !s_online ? QH_INK4 : (s_state == UI_STATE_ALERT ? COL_RED : COL_GREEN);
-    draw_dot(20, 57, 5, dot_color, 255);
-    char status[40];
-    snprintf(status, sizeof(status), "心情 %d · %s",
-             (int)s_stat_target[0], s_online ? "在线" : "离线");
-    draw_text(&ui_font_10_medium, status, 29, 51, COL_WHITE, 205);
+    if (LAYER_HAS_DYNAMIC()) {
+        if (clip_hits(19, 49, 160, 18)) {
+            uint16_t dot_color = !s_online ? QH_INK4 : (s_state == UI_STATE_ALERT ? COL_RED : COL_GREEN);
+            draw_dot(20, 57, 5, dot_color, 255);
+            char status[40];
+            snprintf(status, sizeof(status), "心情 %d · %s",
+                     (int)s_stat_target[0], s_online ? "在线" : "离线");
+            draw_text(&ui_font_10_medium, status, 29, 51, COL_WHITE, 205);
+        }
+        draw_pet(now);
+        draw_pet_effect(now);
+        if (clip_hits(20, 183, 104, 14)) {
+            qh_cloud_divider(&s_c, 20, 187, 104, 118);
+        }
+    }
 
-    draw_pet(now);
-    draw_pet_effect(now);
-    qh_cloud_divider(&s_c, 20, 187, 104, 118);
     draw_capsule();
 }
 
@@ -716,12 +776,19 @@ static bool device_display_power(const home_device_t *d)
 
 static void draw_card_kicker(int x, const char *text, uint16_t dot_color)
 {
+    if (!LAYER_HAS_DYNAMIC() || !clip_hits(x + 8, CARD_Y + 7, 130, 20)) {
+        return;
+    }
     draw_dot(x + 14, CARD_Y + 13, 4, dot_color, 255);
     draw_text(&ui_font_8_medium, text, x + 21, CARD_Y + 9, QH_INK3, 238);
 }
 
 static void draw_indicator(int x)
 {
+    if (!LAYER_HAS_DYNAMIC() ||
+        !clip_hits(x + CARD_W - 70, CARD_Y + 10, 64, 12)) {
+        return;
+    }
     /* 4 段：活动段 8×4，其余 4×4，间距 3，右缘距卡边 13。 */
     const int total = 8 + 3 * 4 + 3 * 3;
     int left = x + CARD_W - 13 - total;
@@ -739,7 +806,13 @@ static void draw_indicator(int x)
 
 static void draw_card_icon(int x, int kind)
 {
-    qh_icon_box(&s_c, x + 14, CARD_Y + 26, 30, 9, false);
+    if (LAYER_HAS_STATIC()) {
+        qh_icon_box(&s_c, x + 14, CARD_Y + 26, 30, 9, false);
+    }
+    if (!LAYER_HAS_DYNAMIC() ||
+        !clip_hits(x + 14, CARD_Y + 26, 30, 30)) {
+        return;
+    }
     int ix = x + 20;
     int iy = CARD_Y + 32;
     if (kind == 0) {
@@ -756,9 +829,15 @@ static void draw_card_icon(int x, int kind)
 
 static void draw_card_cta(int x, const char *text)
 {
-    s3_hd_fill_round_rect(&s_c, x + 14, CARD_Y + 78, 132, 26, 13, QH_CTA_BG);
-    qh_stroke_round(&s_c, x + 14, CARD_Y + 78, 132, 26, 13, QH_BLUE, 46);
-    qh_stroke_round(&s_c, x + 15, CARD_Y + 79, 130, 24, 12, QH_WHITE, 130);
+    if (LAYER_HAS_STATIC()) {
+        s3_hd_fill_round_rect(&s_c, x + 14, CARD_Y + 78, 132, 26, 13, QH_CTA_BG);
+        qh_stroke_round(&s_c, x + 14, CARD_Y + 78, 132, 26, 13, QH_BLUE, 46);
+        qh_stroke_round(&s_c, x + 15, CARD_Y + 79, 130, 24, 12, QH_WHITE, 130);
+    }
+    if (!LAYER_HAS_DYNAMIC() ||
+        !clip_hits(x + 14, CARD_Y + 78, 132, 26)) {
+        return;
+    }
     qh_text(&s_c, &ui_font_10_medium, text, x + 23, CARD_Y + 84, QH_BLUE_DEEP, 255, 0);
     qh_text(&s_c, &ui_font_10_medium, "›", x + 134, CARD_Y + 82, QH_BLUE_DEEP, 230, 0);
 }
@@ -769,11 +848,16 @@ static void draw_card_greeting(int x)
     snprintf(kick, sizeof(kick), "现在 · %s", s_clock_hm);
     draw_card_kicker(x, kick, s_online ? QH_BLUE : QH_INK4);
     draw_card_icon(x, 0);
-    draw_text_ellipsis(&ui_font_18_black, greeting_text(), x + 50, CARD_Y + 26,
-                       96, QH_INK, 255);
-    char env[64];
-    env_line(env, sizeof(env));
-    qh_text_dynamic(&s_c, env, x + 14, CARD_Y + 55, CARD_W - 28, QH_INK2, 255, 12);
+    if (LAYER_HAS_DYNAMIC() && clip_hits(x + 50, CARD_Y + 26, 100, 18)) {
+        draw_text_ellipsis(&ui_font_18_black, greeting_text(), x + 50, CARD_Y + 26,
+                           96, QH_INK, 255);
+    }
+    if (LAYER_HAS_DYNAMIC() &&
+        clip_hits(x + 14, CARD_Y + 55, CARD_W - 28, 16)) {
+        char env[64];
+        env_line(env, sizeof(env));
+        qh_text_dynamic(&s_c, env, x + 14, CARD_Y + 55, CARD_W - 28, QH_INK2, 255, 12);
+    }
     draw_card_cta(x, "看看小安");
 }
 
@@ -796,24 +880,29 @@ static void draw_card_music(int x)
     draw_card_kicker(x, kick, dot);
     draw_card_icon(x, 1);
 
-    const char *title = !s_airplay_active ? "未连接"
-                        : (s_track[0] ? s_track
-                                      : (s_music_dur > 0 ? "未命名曲目" : "正在连接…"));
-    qh_text_dynamic(&s_c, title, x + 50, CARD_Y + 26, 96, QH_INK, 255, 18);
-    char body[96];
-    if (s_airplay_active) {
-        int pos = s_music_pos > 0 ? s_music_pos : 0;
-        if (s_music_dur > 0 && pos > s_music_dur) pos = s_music_dur;
-        if (!s_track[0] && s_music_dur <= 0) {
-            snprintf(body, sizeof(body), "%s", "正在连接…");
-        } else {
-            snprintf(body, sizeof(body), "%s · %02d:%02d",
-                     s_artist[0] ? s_artist : "AirPlay", pos / 60, pos % 60);
-        }
-    } else {
-        snprintf(body, sizeof(body), "在 iPhone 上选择 AirPlay");
+    if (LAYER_HAS_DYNAMIC() && clip_hits(x + 50, CARD_Y + 26, 100, 18)) {
+        const char *title = !s_airplay_active ? "未连接"
+                            : (s_track[0] ? s_track
+                                          : (s_music_dur > 0 ? "未命名曲目" : "正在连接…"));
+        qh_text_dynamic(&s_c, title, x + 50, CARD_Y + 26, 96, QH_INK, 255, 18);
     }
-    qh_text_dynamic(&s_c, body, x + 14, CARD_Y + 55, CARD_W - 28, QH_INK2, 255, 10);
+    if (LAYER_HAS_DYNAMIC() &&
+        clip_hits(x + 14, CARD_Y + 55, CARD_W - 28, 16)) {
+        char body[96];
+        if (s_airplay_active) {
+            int pos = s_music_pos > 0 ? s_music_pos : 0;
+            if (s_music_dur > 0 && pos > s_music_dur) pos = s_music_dur;
+            if (!s_track[0] && s_music_dur <= 0) {
+                snprintf(body, sizeof(body), "%s", "正在连接…");
+            } else {
+                snprintf(body, sizeof(body), "%s · %02d:%02d",
+                         s_artist[0] ? s_artist : "AirPlay", pos / 60, pos % 60);
+            }
+        } else {
+            snprintf(body, sizeof(body), "在 iPhone 上选择 AirPlay");
+        }
+        qh_text_dynamic(&s_c, body, x + 14, CARD_Y + 55, CARD_W - 28, QH_INK2, 255, 10);
+    }
     draw_card_cta(x, "打开播放器");
 }
 
@@ -821,11 +910,16 @@ static void draw_card_quick(int x)
 {
     draw_card_kicker(x, "QUICK · 本机", QH_BLUE);
     draw_card_icon(x, 2);
-    draw_text(&ui_font_18_black, "快捷控制", x + 50, CARD_Y + 26, QH_INK, 255);
-    char body[64];
-    snprintf(body, sizeof(body), "亮度 %d%% · 音量 %d%%", s_brightness, s_volume);
-    draw_text_ellipsis(&ui_font_10_medium, body, x + 14, CARD_Y + 55,
-                       CARD_W - 28, QH_INK2, 255);
+    if (LAYER_HAS_DYNAMIC() && clip_hits(x + 50, CARD_Y + 26, 100, 18)) {
+        draw_text(&ui_font_18_black, "快捷控制", x + 50, CARD_Y + 26, QH_INK, 255);
+    }
+    if (LAYER_HAS_DYNAMIC() &&
+        clip_hits(x + 14, CARD_Y + 55, CARD_W - 28, 16)) {
+        char body[64];
+        snprintf(body, sizeof(body), "亮度 %d%% · 音量 %d%%", s_brightness, s_volume);
+        draw_text_ellipsis(&ui_font_10_medium, body, x + 14, CARD_Y + 55,
+                           CARD_W - 28, QH_INK2, 255);
+    }
     draw_card_cta(x, "打开控制");
 }
 
@@ -848,17 +942,21 @@ static void draw_card_mijia(int x)
     }
     draw_card_kicker(x, kick, dot);
     draw_card_icon(x, 3);
-    draw_text(&ui_font_18_black, "米家设备", x + 50, CARD_Y + 26, QH_INK, 255);
-
-    const home_device_t *d = first_known_device();
-    char body[160];
-    if (d) {
-        snprintf(body, sizeof(body), "%.80s · %s", d->name,
-                 device_display_power(d) ? "已开启" : "已关闭");
-    } else {
-        snprintf(body, sizeof(body), "等待米家数据");
+    if (LAYER_HAS_DYNAMIC() && clip_hits(x + 50, CARD_Y + 26, 100, 18)) {
+        draw_text(&ui_font_18_black, "米家设备", x + 50, CARD_Y + 26, QH_INK, 255);
     }
-    qh_text_dynamic(&s_c, body, x + 14, CARD_Y + 55, CARD_W - 28, QH_INK2, 255, 10);
+    if (LAYER_HAS_DYNAMIC() &&
+        clip_hits(x + 14, CARD_Y + 55, CARD_W - 28, 16)) {
+        const home_device_t *d = first_known_device();
+        char body[160];
+        if (d) {
+            snprintf(body, sizeof(body), "%.80s · %s", d->name,
+                     device_display_power(d) ? "已开启" : "已关闭");
+        } else {
+            snprintf(body, sizeof(body), "等待米家数据");
+        }
+        qh_text_dynamic(&s_c, body, x + 14, CARD_Y + 55, CARD_W - 28, QH_INK2, 255, 10);
+    }
     draw_card_cta(x, "管理设备");
 }
 
@@ -867,7 +965,9 @@ static void draw_card(int index, int x)
     if (!clip_hits(x - 3, CARD_Y - 2, CARD_W + 6, CARD_H + 8)) {
         return;
     }
-    qh_card(&s_c, x, CARD_Y, CARD_W, CARD_H, CARD_R, true, true);
+    if (LAYER_HAS_STATIC()) {
+        qh_card(&s_c, x, CARD_Y, CARD_W, CARD_H, CARD_R, true, true);
+    }
     draw_indicator(x);
     switch (index) {
     case 0: draw_card_greeting(x); break;
@@ -906,37 +1006,45 @@ static void draw_status(uint32_t now)
         return;
     }
     (void)now;
-    qh_card(&s_c, STAT_X, STAT_Y, STAT_W, STAT_H, STAT_R, true, true);
+    if (LAYER_HAS_STATIC()) {
+        qh_card(&s_c, STAT_X, STAT_Y, STAT_W, STAT_H, STAT_R, true, true);
 
-    draw_text(&ui_font_10_medium, "小安的状态", STAT_X + 12, STAT_Y + 8,
-              COL_DARK, 255);
-    uint16_t on_color = !s_online ? QH_INK4 : (s_state == UI_STATE_ALERT ? COL_RED : COL_GREEN);
-    draw_dot(STAT_X + 122, STAT_Y + 13, 5, on_color, 255);
-    qh_text_right(&s_c, &ui_font_8_medium, s_online ? "在线" : "离线",
-                  STAT_X + STAT_W - 12, STAT_Y + 9, on_color, 255, 0);
+        draw_text(&ui_font_10_medium, "小安的状态", STAT_X + 12, STAT_Y + 8,
+                  COL_DARK, 255);
+        qh_cloud_divider(&s_c, STAT_X + 12, STAT_Y + 24, STAT_W - 24, 145);
+    }
 
-    qh_cloud_divider(&s_c, STAT_X + 12, STAT_Y + 24, STAT_W - 24, 145);
+    if (LAYER_HAS_DYNAMIC() && clip_hits(STAT_X + 100, STAT_Y + 4, 60, 20)) {
+        uint16_t on_color = !s_online ? QH_INK4 : (s_state == UI_STATE_ALERT ? COL_RED : COL_GREEN);
+        draw_dot(STAT_X + 122, STAT_Y + 13, 5, on_color, 255);
+        qh_text_right(&s_c, &ui_font_8_medium, s_online ? "在线" : "离线",
+                      STAT_X + STAT_W - 12, STAT_Y + 9, on_color, 255, 0);
+    }
 
     static const char *labels[3] = {"心情", "精力", "饱食"};
     for (int i = 0; i < 3; i++) {
         int ry = STAT_Y + 34 + i * 17;
-        draw_text(&ui_font_10_medium, labels[i], STAT_X + 12, ry, COL_SECOND, 255);
-
         const int track_x = STAT_X + 38;
         const int track_w = 88;
-        s3_hd_fill_round_rect(&s_c, track_x, ry + 6, track_w, 4, 2, COL_TRACK);
-        int value = (int)s_stat_disp[i];
-        if (value < 0) value = 0;
-        if (value > 1000) value = 1000;
-        int fill = track_w * value / 1000;
-        if (fill > 0) {
-            s3_hd_fill_round_rect(&s_c, track_x, ry + 6, fill, 4, 2, stat_color(i));
+        if (LAYER_HAS_STATIC()) {
+            draw_text(&ui_font_10_medium, labels[i], STAT_X + 12, ry, COL_SECOND, 255);
+            s3_hd_fill_round_rect(&s_c, track_x, ry + 6, track_w, 4, 2, COL_TRACK);
         }
+        if (LAYER_HAS_DYNAMIC() &&
+            clip_hits(STAT_X + 28, ry, STAT_W - 36, 16)) {
+            int value = (int)s_stat_disp[i];
+            if (value < 0) value = 0;
+            if (value > 1000) value = 1000;
+            int fill = track_w * value / 1000;
+            if (fill > 0) {
+                s3_hd_fill_round_rect(&s_c, track_x, ry + 6, fill, 4, 2, stat_color(i));
+            }
 
-        char buf[16];
-        snprintf(buf, sizeof(buf), "%d", (int)((s_stat_disp[i] + 5) / 10));
-        qh_text_right(&s_c, &ui_font_10_medium, buf, STAT_X + STAT_W - 12, ry,
-                      COL_DARK, 255, 0);
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%d", (int)((s_stat_disp[i] + 5) / 10));
+            qh_text_right(&s_c, &ui_font_10_medium, buf, STAT_X + STAT_W - 12, ry,
+                          COL_DARK, 255, 0);
+        }
     }
 }
 
@@ -976,8 +1084,8 @@ static void build_page_state(ui_qh_state_t *st)
 
     st->airplay_active = s_airplay_active;
     st->playing = s_music_playing;
-    strncpy(st->track, s_track, sizeof(st->track) - 1);
-    strncpy(st->artist, s_artist, sizeof(st->artist) - 1);
+    copy_str(st->track, sizeof(st->track), s_track);
+    copy_str(st->artist, sizeof(st->artist), s_artist);
     st->pos_sec = s_music_pos;
     st->dur_sec = s_music_dur;
 
@@ -986,7 +1094,7 @@ static void build_page_state(ui_qh_state_t *st)
     st->auto_on = s_auto_on;
     st->auto_available = s_auto_available;
     st->dragging = (uint8_t)s_drag_slider;
-    strncpy(st->ambient, s_ambient, sizeof(st->ambient) - 1);
+    copy_str(st->ambient, sizeof(st->ambient), s_ambient);
 
     st->rows = 0;
     for (int i = 0; i < HOME_DEVICE_SLOTS; i++) {
@@ -1000,27 +1108,216 @@ static void build_page_state(ui_qh_state_t *st)
         out->pending = d->pending;
         out->slot = i;
         out->generation = d->generation;
-        strncpy(out->name, d->name, sizeof(out->name) - 1);
-        strncpy(out->type, d->type, sizeof(out->type) - 1);
+        copy_str(out->name, sizeof(out->name), d->name);
+        copy_str(out->type, sizeof(out->type), d->type);
         if (d->pending) st->cmd_pending = true;
     }
 }
 
-static void scene_render(uint32_t now)
+static void clamp_rect(int *x, int *y, int *w, int *h)
 {
-    s3_hd_fill_rect(&s_c, 0, 0, SCR_W, SCR_H, COL_BG);
-    if (s_view != UI_QH_PAGE_HOME) {
-        ui_qh_state_t st;
-        build_page_state(&st);
-        ui_qh_pages_render(&s_c, s_view, &st, s_page_shift);
+    if (*x < 0) { *w += *x; *x = 0; }
+    if (*y < 0) { *h += *y; *y = 0; }
+    if (*x + *w > SCR_W) *w = SCR_W - *x;
+    if (*y + *h > SCR_H) *h = SCR_H - *y;
+    if (*w < 0) *w = 0;
+    if (*h < 0) *h = 0;
+}
+
+/* --------------------------- 静态层缓存/合成 ---------------------------- */
+
+/* 主页静态层 = 白瓷底 + Hero 瓷卡/渐变/角饰/标题 + 状态区瓷卡/标题/轨道。
+ * 四张预览卡共用同一张静态卡框，滑动时按 x 偏移贴图，不重复画莲纹/阴影。 */
+static void build_home_bg(void)
+{
+    s3_hd_canvas_t saved_c = s_c;
+    render_layer_t saved_layer = s_layer;
+    if (!s3_hd_canvas_init(&s_c, s_bg, SCR_W, SCR_H, SCR_W)) {
+        s_c = saved_c;
         return;
     }
+    s3_hd_fill_rect(&s_c, 0, 0, SCR_W, SCR_H, COL_BG);
+    s_layer = LAYER_STATIC;
+    uint32_t now = lv_tick_get();
+    draw_hero(now);
+    draw_status(now);
+    s_layer = saved_layer;
+    s_c = saved_c;
+}
+
+static void build_card_bg(void)
+{
+    s3_hd_canvas_t c;
+    if (!s3_hd_canvas_init(&c, s_card_bg, CARD_DIRTY_W, CARD_DIRTY_H, CARD_DIRTY_W)) {
+        return;
+    }
+    /* tile 原点对齐 CARD_DIRTY_X/Y，卡片本体位于局部 (2,2)。 */
+    const int x = 2;
+    const int y = 2;
+    s3_hd_fill_rect(&c, 0, 0, CARD_DIRTY_W, CARD_DIRTY_H, COL_BG);
+    qh_card(&c, x, y, CARD_W, CARD_H, CARD_R, true, true);
+    qh_icon_box(&c, x + 14, y + 26, 30, 9, false);
+    s3_hd_fill_round_rect(&c, x + 14, y + 78, 132, 26, 13, QH_CTA_BG);
+    qh_stroke_round(&c, x + 14, y + 78, 132, 26, 13, QH_BLUE, 46);
+    qh_stroke_round(&c, x + 15, y + 79, 130, 24, 12, QH_WHITE, 130);
+}
+
+static void build_page_bg(ui_qh_page_t page, int rows)
+{
+    s3_hd_canvas_t saved_c = s_c;
+    if (!s3_hd_canvas_init(&s_c, s_bg, SCR_W, SCR_H, SCR_W)) {
+        s_c = saved_c;
+        return;
+    }
+    s3_hd_fill_rect(&s_c, 0, 0, SCR_W, SCR_H, QH_BG);
+    ui_qh_pages_render_bg(&s_c, page, rows, 0);
+    s_c = saved_c;
+}
+
+static void ensure_bg(void)
+{
+    if (!s_card_bg_ready) {
+        build_card_bg();
+        s_card_bg_ready = true;
+    }
+    if (s_view == UI_QH_PAGE_HOME) {
+        if (s_bg_page != UI_QH_PAGE_HOME) {
+            build_home_bg();
+            s_bg_page = UI_QH_PAGE_HOME;
+            s_bg_rows = 0;
+        }
+        return;
+    }
+    /* 米家列表瓷卡高度随在线设备数变化，只在行数变化时重建静态层。 */
+    int rows = (s_view == UI_QH_PAGE_MIJIA) ? device_online_count() : 0;
+    if (s_bg_page != s_view || s_bg_rows != rows) {
+        build_page_bg(s_view, rows);
+        s_bg_page = s_view;
+        s_bg_rows = rows;
+    }
+}
+
+static void blit_home_bg_region(int x, int y, int w, int h)
+{
+    clamp_rect(&x, &y, &w, &h);
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    for (int yy = y; yy < y + h; yy++) {
+        memcpy(s_fb + (size_t)yy * SCR_W + x,
+               s_bg + (size_t)yy * SCR_W + x,
+               (size_t)w * sizeof(uint16_t));
+    }
+}
+
+/* 页面入场/退场位移 xoff 时从静态背景按列平移拷贝，越界列补白瓷底。 */
+static void blit_page_bg_region(int x, int y, int w, int h, int xoff)
+{
+    clamp_rect(&x, &y, &w, &h);
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    int valid0 = xoff;
+    int valid1 = xoff + SCR_W;
+    int c0 = x < valid0 ? valid0 : x;
+    int c1 = x + w > valid1 ? valid1 : x + w;
+    for (int yy = y; yy < y + h; yy++) {
+        uint16_t *dst = s_fb + (size_t)yy * SCR_W;
+        for (int xx = x; xx < (c0 < x + w ? c0 : x + w); xx++) {
+            dst[xx] = COL_BG;
+        }
+        if (c1 > c0) {
+            memcpy(dst + c0,
+                   s_bg + (size_t)yy * SCR_W + (c0 - xoff),
+                   (size_t)(c1 - c0) * sizeof(uint16_t));
+        }
+        for (int xx = (c1 > c0 ? c1 : x); xx < x + w; xx++) {
+            dst[xx] = COL_BG;
+        }
+    }
+}
+
+static void blit_card_tile(int card_x, int cx0, int cy0, int cx1, int cy1)
+{
+    int ox = card_x - 2;
+    int oy = CARD_Y - 2;
+    int sx0 = ox > cx0 ? ox : cx0;
+    int sx1 = ox + CARD_DIRTY_W < cx1 ? ox + CARD_DIRTY_W : cx1;
+    int sy0 = oy > cy0 ? oy : cy0;
+    int sy1 = oy + CARD_DIRTY_H < cy1 ? oy + CARD_DIRTY_H : cy1;
+    if (sx0 >= sx1 || sy0 >= sy1) {
+        return;
+    }
+    for (int yy = sy0; yy < sy1; yy++) {
+        const uint16_t *src = s_card_bg +
+                              (size_t)(yy - oy) * CARD_DIRTY_W + (sx0 - ox);
+        uint16_t *dst = s_fb + (size_t)yy * SCR_W + sx0;
+        int n = sx1 - sx0;
+        for (int i = 0; i < n; i++) {
+            uint16_t v = src[i];
+            /* 透明像素（= 主页底色）跳过，滑动时两张卡相邻不会互相盖底色。 */
+            if (v != COL_BG) {
+                dst[i] = v;
+            }
+        }
+    }
+}
+
+static void blit_home_cards_region(int x, int y, int w, int h)
+{
+    int x1 = x + w;
+    int y1 = y + h;
+    if (s_card_dx == 0) {
+        blit_card_tile(CARD_X, x, y, x1, y1);
+        return;
+    }
+    blit_card_tile(CARD_X + s_card_dx, x, y, x1, y1);
+    if (s_card_dx < 0) {
+        if (s_card + 1 < CARD_COUNT) {
+            blit_card_tile(CARD_X + s_card_dx + CARD_W, x, y, x1, y1);
+        }
+    } else if (s_card - 1 >= 0) {
+        blit_card_tile(CARD_X + s_card_dx - CARD_W, x, y, x1, y1);
+    }
+}
+
+static void compose_home_region(int x, int y, int w, int h, bool with_detail)
+{
+    ensure_bg();
+    clamp_rect(&x, &y, &w, &h);
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    blit_home_bg_region(x, y, w, h);
+    blit_home_cards_region(x, y, w, h);
+
+    s3_hd_canvas_set_clip(&s_c, x, y, w, h);
+    s_layer = LAYER_DYNAMIC;
+    uint32_t now = lv_tick_get();
     draw_hero(now);
     draw_cards();
     draw_status(now);
-    if (s_detail_open) {
+    s_layer = LAYER_FULL;
+    s3_hd_canvas_clear_clip(&s_c);
+    if (with_detail && s_detail_open) {
         draw_detail();
     }
+}
+
+static void compose_page_region(int x, int y, int w, int h)
+{
+    ensure_bg();
+    clamp_rect(&x, &y, &w, &h);
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    blit_page_bg_region(x, y, w, h, s_page_shift);
+    s3_hd_canvas_set_clip(&s_c, x, y, w, h);
+    ui_qh_state_t st;
+    build_page_state(&st);
+    ui_qh_pages_render_fg(&s_c, s_view, &st, s_page_shift);
+    s3_hd_canvas_clear_clip(&s_c);
+    s_layer = LAYER_FULL;
 }
 
 /* LVGL 以 LV_COLOR_16_SWAP=y 编译，帧缓冲里的 RGB565 必须按面板字节序
@@ -1049,8 +1346,11 @@ static void redraw_all(void)
     if (!s_ready) {
         return;
     }
-    s3_hd_canvas_clear_clip(&s_c);
-    scene_render(lv_tick_get());
+    if (s_view == UI_QH_PAGE_HOME) {
+        compose_home_region(0, 0, SCR_W, SCR_H, true);
+    } else {
+        compose_page_region(0, 0, SCR_W, SCR_H);
+    }
     swap_region(0, 0, SCR_W, SCR_H);
     invalidate_area(0, 0, SCR_W, SCR_H);
     s_tick_drew = true;
@@ -1065,9 +1365,11 @@ static void redraw_region(int x, int y, int w, int h)
         redraw_all();
         return;
     }
-    s3_hd_canvas_set_clip(&s_c, x, y, w, h);
-    scene_render(lv_tick_get());
-    s3_hd_canvas_clear_clip(&s_c);
+    if (s_view == UI_QH_PAGE_HOME) {
+        compose_home_region(x, y, w, h, false);
+    } else {
+        compose_page_region(x, y, w, h);
+    }
     swap_region(x, y, w, h);
     invalidate_area(x, y, w, h);
     s_tick_drew = true;
@@ -1190,8 +1492,7 @@ static void set_bubble(const char *text)
     if (text == NULL) {
         return;
     }
-    strncpy(s_bubble, text, sizeof(s_bubble) - 1);
-    s_bubble[sizeof(s_bubble) - 1] = '\0';
+    copy_str(s_bubble, sizeof(s_bubble), text);
     s_bubble_on = true;
     s_bubble_until = lv_tick_get() + 1300;
     redraw_region(PET_DIRTY_X, PET_DIRTY_Y, PET_DIRTY_W, PET_DIRTY_H);
@@ -1496,12 +1797,20 @@ static void touch_cb(lv_event_t *e)
         }
         if (s_view != UI_QH_PAGE_HOME) {
             if (s_drag_slider != UI_QH_SLIDER_NONE) {
-                int v = ui_qh_pages_slider_value(s_view, s_drag_slider, p.x);
-                if (s_drag_slider == UI_QH_SLIDER_BRIGHTNESS) quick_brightness_changed(v, true);
+                ui_qh_slider_t sl = s_drag_slider;
+                int v = ui_qh_pages_slider_value(s_view, sl, p.x);
+                if (sl == UI_QH_SLIDER_BRIGHTNESS) quick_brightness_changed(v, true);
                 else quick_volume_changed(v, true);
                 s_drag_slider = UI_QH_SLIDER_NONE;
                 s_pressed = false;
-                redraw_all();
+                /* 只刷滑条所在卡片，避免松手时整屏 153KB SPI 重刷。 */
+                if (s_view == UI_QH_PAGE_MUSIC) {
+                    redraw_region(8, 192, 304, 40);
+                } else if (sl == UI_QH_SLIDER_BRIGHTNESS) {
+                    redraw_region(8, 64, 304, 96);
+                } else {
+                    redraw_region(8, 168, 304, 64);
+                }
                 return;
             }
             int dx = p.x - s_press.x;
@@ -1655,8 +1964,7 @@ static void refresh_ambient(uint32_t now)
 
     bool changed = strcmp(buf, s_ambient) != 0 ||
                    s_auto_available != als_ok;
-    strncpy(s_ambient, buf, sizeof(s_ambient) - 1);
-    s_ambient[sizeof(s_ambient) - 1] = '\0';
+    copy_str(s_ambient, sizeof(s_ambient), buf);
     s_auto_available = als_ok;   /* 自动亮度只能由 ALS 目标驱动，环境光仅参考显示 */
     if (changed) {
         if (s_view == UI_QH_PAGE_QUICK) {
@@ -1765,7 +2073,7 @@ static void tick_cb(lv_timer_t *timer)
     if (s_pet_group == PET_GROUP_WAITING ||
         s_state == UI_STATE_LISTENING || s_state == UI_STATE_THINKING ||
         s_state == UI_STATE_SPEAKING) {
-        pet_dirty = true; /* 环每 50ms 变化 */
+        pet_dirty = true; /* 聆听环随 tick 变化 */
     }
     if (tick_elapsed(now, s_pet_glance_until) < 0) {
         pet_dirty = true;
@@ -1798,11 +2106,6 @@ static void tick_cb(lv_timer_t *timer)
     if (s_bubble_on && tick_elapsed(now, s_bubble_until) >= 0) {
         s_bubble_on = false;
         redraw_region(PET_DIRTY_X, PET_DIRTY_Y, PET_DIRTY_W, PET_DIRTY_H);
-    }
-
-    /* 卡片 kicker 的 5×5 呼吸点：设计稿里的“现在/正在播放”脉冲。 */
-    if (s_card_anim_dir == 0 && s_card_dx == 0) {
-        redraw_region(CARD_X + 8, CARD_Y + 11, 10, 10);
     }
 
     /* 不可见卡只记 dirty，切到该卡/横滑结束时按最新快照合成一次。 */
@@ -1881,11 +2184,9 @@ void ui_hd_home_set_music_meta(const char *text)
         if (n >= sizeof(s_track)) n = sizeof(s_track) - 1;
         memcpy(s_track, text, n);
         s_track[n] = '\0';
-        strncpy(s_artist, sep + 3, sizeof(s_artist) - 1);
-        s_artist[sizeof(s_artist) - 1] = '\0';
+        copy_str(s_artist, sizeof(s_artist), sep + 3);
     } else {
-        strncpy(s_track, text, sizeof(s_track) - 1);
-        s_track[sizeof(s_track) - 1] = '\0';
+        copy_str(s_track, sizeof(s_track), text);
         s_artist[0] = '\0';
     }
     s_card_dirty[1] = true;
@@ -1978,9 +2279,8 @@ void ui_hd_home_set_failed(const char *reason, int duration_ms)
 {
     if (!s_ready) return;
     if (duration_ms <= 0) duration_ms = 1200;
-    strncpy(s_fail_text, (reason && reason[0]) ? reason : "出错了",
-            sizeof(s_fail_text) - 1);
-    s_fail_text[sizeof(s_fail_text) - 1] = '\0';
+    copy_str(s_fail_text, sizeof(s_fail_text),
+             (reason && reason[0]) ? reason : "出错了");
     s_pet_fail_until = lv_tick_get() + (uint32_t)duration_ms;
 }
 
@@ -2101,20 +2401,33 @@ bool ui_hd_home_create(lv_obj_t *parent)
         return false;
     }
     s_fb = (uint16_t *)heap_caps_malloc(S3_HD_FB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_bg = (uint16_t *)heap_caps_malloc(S3_HD_FB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_card_bg = (uint16_t *)heap_caps_malloc(
+        (size_t)CARD_DIRTY_W * CARD_DIRTY_H * sizeof(uint16_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_pet_idx = (uint8_t *)heap_caps_malloc(PET_IDX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (s_fb == NULL || s_pet_idx == NULL) {
-        ESP_LOGE(TAG, "PSRAM alloc failed (fb=%p pet=%p)", s_fb, s_pet_idx);
+    if (s_fb == NULL || s_bg == NULL || s_card_bg == NULL || s_pet_idx == NULL) {
+        ESP_LOGE(TAG, "PSRAM alloc failed (fb=%p bg=%p card_bg=%p pet=%p)",
+                 s_fb, s_bg, s_card_bg, s_pet_idx);
         if (s_fb) heap_caps_free(s_fb);
+        if (s_bg) heap_caps_free(s_bg);
+        if (s_card_bg) heap_caps_free(s_card_bg);
         if (s_pet_idx) heap_caps_free(s_pet_idx);
         s_fb = NULL;
+        s_bg = NULL;
+        s_card_bg = NULL;
         s_pet_idx = NULL;
         return false;
     }
     memset(s_fb, 0, S3_HD_FB_BYTES);
     if (!s3_hd_canvas_init(&s_c, s_fb, SCR_W, SCR_H, SCR_W)) {
         heap_caps_free(s_fb);
+        heap_caps_free(s_bg);
+        heap_caps_free(s_card_bg);
         heap_caps_free(s_pet_idx);
         s_fb = NULL;
+        s_bg = NULL;
+        s_card_bg = NULL;
         s_pet_idx = NULL;
         return false;
     }
@@ -2138,6 +2451,12 @@ bool ui_hd_home_create(lv_obj_t *parent)
     s_pet_frame = 0;
     s_pet_frame_ms = lv_tick_get();
     s_pet_last_pm = -1;
+    s_pet_decoded_data = NULL;
+    s_pet_decoded_ok = false;
+    s_bg_page = UI_QH_PAGE_COUNT;
+    s_bg_rows = -1;
+    s_card_bg_ready = false;
+    s_layer = LAYER_FULL;
     s_perf_t0 = lv_tick_get();
     s_online = false;          /* 等 INTENT_NET_UP；启动时先显示未知/离线 */
     s_airplay_active = false;
@@ -2182,9 +2501,11 @@ bool ui_hd_home_create(lv_obj_t *parent)
     lv_obj_add_event_cb(s_touch, touch_cb, LV_EVENT_ALL, NULL);
     lv_obj_move_foreground(s_touch);
 
-    s_tick = lv_timer_create(tick_cb, 50, NULL);
-    ESP_LOGI(TAG, "Qinghua 4-page ready: fb=%u B (PSRAM), pet=%u B, 20 fps tick",
-             (unsigned)S3_HD_FB_BYTES, (unsigned)PET_IDX_BYTES);
+    /* 33ms tick 与 LVGL 刷新周期对齐，允许 30fps 脏区更新（原 50ms 上限 20fps）。 */
+    s_tick = lv_timer_create(tick_cb, 33, NULL);
+    ESP_LOGI(TAG, "Qinghua 4-page ready: fb=%u B bg=%u B card=%u B pet=%u B (PSRAM), 30 fps tick",
+             (unsigned)S3_HD_FB_BYTES, (unsigned)S3_HD_FB_BYTES,
+             (unsigned)(CARD_DIRTY_W * CARD_DIRTY_H * 2), (unsigned)PET_IDX_BYTES);
     return true;
 }
 

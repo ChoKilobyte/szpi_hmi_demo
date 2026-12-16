@@ -12,6 +12,10 @@ CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
 CONFIG_ESP32S3_DATA_CACHE_64KB=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
 
+# 自绘软件渲染（青花瓷四页）对编译优化极敏感：-Og 逐像素绘制约 10fps，
+# 改用性能优化 -O2（CONFIG_COMPILER_OPTIMIZATION_PERF）是最大单项收益。
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
 # LVGL：16bit 色深字节交换 + 自定义内存 + 大字体支持（中文字库用到扩展区）。
 # 青花瓷四页自绘像素，LVGL 只保留 obj/img/label/btn/arc + GIF（告警鱼）所需组件。
 CONFIG_LV_COLOR_16_SWAP=y

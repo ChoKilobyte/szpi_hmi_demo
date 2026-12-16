@@ -82,6 +82,14 @@ bool s3_hd_draw_p4i(s3_hd_canvas_t *c, const uint8_t *data, size_t size,
                     uint8_t *indices, size_t capacity,
                     int dx, int dy, int dw, int dh);
 
+/* 同一帧只解码一次：info 存调色板/尺寸，indices 存索引。
+ * prepared 版本不再重复校验压缩流，供呼吸缩放/脏区重绘复用。 */
+bool s3_hd_p4i_decode(const uint8_t *data, size_t size,
+                      uint8_t *indices, size_t capacity);
+bool s3_hd_draw_p4i_prepared(s3_hd_canvas_t *c, const s3_hd_p4i_info_t *info,
+                             const uint8_t *indices,
+                             int dx, int dy, int dw, int dh);
+
 #ifdef __cplusplus
 }
 #endif

@@ -67,9 +67,15 @@ typedef struct {
     ui_qh_device_t dev[UI_QH_DEV_ROWS];
 } ui_qh_state_t;
 
-/* 绘制整页（含 304×48 白瓷题签）；xoff 仅用于 12px 入场位移动效。 */
+/* 绘制整页（含 304×48 白瓷题签）；xoff 仅用于 12px 入场位移动效。
+ * 固件侧可把静态层预渲染到单独背景帧缓冲，只对脏区贴背景 + 重绘动态层；
+ * 下面两个接口就是该拆分，ui_qh_pages_render 仍等价于静态层 + 动态层。 */
 void ui_qh_pages_render(s3_hd_canvas_t *c, ui_qh_page_t page,
                         const ui_qh_state_t *st, int xoff);
+void ui_qh_pages_render_bg(s3_hd_canvas_t *c, ui_qh_page_t page,
+                           int rows, int xoff);
+void ui_qh_pages_render_fg(s3_hd_canvas_t *c, ui_qh_page_t page,
+                           const ui_qh_state_t *st, int xoff);
 
 typedef enum {
     UI_QH_TAP_NONE = 0,

@@ -385,6 +385,77 @@ bool s3_hd_p4i_info(const uint8_t *data, size_t size, s3_hd_p4i_info_t *out)
     return true;
 }
 
+bool s3_hd_p4i_decode(const uint8_t *data, size_t size,
+                      uint8_t *indices, size_t capacity)
+{
+    if (!data || !indices) {
+        return false;
+    }
+    s3_hd_p4i_info_t info;
+    if (!s3_hd_p4i_info(data, size, &info)) {
+        return false;
+    }
+    size_t count = (size_t)info.width * (size_t)info.height;
+    if (capacity < count) {
+        return false;
+    }
+    return pet_image_decode(data, size, indices, capacity);
+}
+
+bool s3_hd_draw_p4i_prepared(s3_hd_canvas_t *c, const s3_hd_p4i_info_t *info,
+                             const uint8_t *indices,
+                             int dx, int dy, int dw, int dh)
+{
+    if (!c || !c->fb || !info || !indices || info->width <= 0 || info->height <= 0) {
+        return false;
+    }
+    if (dw <= 0) {
+        dw = info->width;
+    }
+    if (dh <= 0) {
+        dh = info->height;
+    }
+
+    int x0, y0, x1, y1;
+    if (!canvas_clip_span(c, dx, dy, dw, dh, &x0, &y0, &x1, &y1)) {
+        return true; /* 完全在裁剪区外 */
+    }
+
+    const int64_t step_x = scale_step(info->width, dw);
+    const int64_t step_y = scale_step(info->height, dh);
+    int64_t sy_fixed = scale_origin(y0 - dy, info->height, dh, step_y);
+
+    /* x0..x1 / y0..y1 已落在画布和裁剪区交集内，直接写行指针，
+     * 避免逐像素 canvas_contains + 函数调用。 */
+    for (int y = y0; y < y1; y++) {
+        int sy = (int)(sy_fixed >> 16);
+        if (sy >= info->height) {
+            sy = info->height - 1;
+        }
+        const uint8_t *src_row = indices + (size_t)sy * (size_t)info->width;
+        uint16_t *dst_row = c->fb + (size_t)y * (size_t)c->stride;
+        int64_t sx_fixed = scale_origin(x0 - dx, info->width, dw, step_x);
+        for (int x = x0; x < x1; x++) {
+            int sx = (int)(sx_fixed >> 16);
+            if (sx >= info->width) {
+                sx = info->width - 1;
+            }
+            uint8_t palette_index = src_row[sx];
+            uint8_t alpha = info->alpha[palette_index];
+            if (alpha == 255) {
+                dst_row[x] = info->palette[palette_index];
+            } else if (alpha) {
+                uint8_t r, g, b;
+                rgb565_unpack(info->palette[palette_index], &r, &g, &b);
+                dst_row[x] = blend_rgb565(dst_row[x], r, g, b, alpha);
+            }
+            sx_fixed += step_x;
+        }
+        sy_fixed += step_y;
+    }
+    return true;
+}
+
 bool s3_hd_draw_p4i(s3_hd_canvas_t *c, const uint8_t *data, size_t size,
                     uint8_t *indices, size_t capacity,
                     int dx, int dy, int dw, int dh)
@@ -400,49 +471,5 @@ bool s3_hd_draw_p4i(s3_hd_canvas_t *c, const uint8_t *data, size_t size,
     if (capacity < count || !pet_image_decode(data, size, indices, capacity)) {
         return false;
     }
-    if (dw <= 0) {
-        dw = info.width;
-    }
-    if (dh <= 0) {
-        dh = info.height;
-    }
-
-    int x0, y0, x1, y1;
-    if (!canvas_clip_span(c, dx, dy, dw, dh, &x0, &y0, &x1, &y1)) {
-        return true; /* 解码成功但完全在裁剪区外 */
-    }
-
-    const int64_t step_x = scale_step(info.width, dw);
-    const int64_t step_y = scale_step(info.height, dh);
-    int64_t sy_fixed = scale_origin(y0 - dy, info.height, dh, step_y);
-
-    for (int y = y0; y < y1; y++) {
-        int sy = (int)(sy_fixed >> 16);
-        if (sy >= info.height) {
-            sy = info.height - 1;
-        }
-        const uint8_t *src_row = indices + (size_t)sy * (size_t)info.width;
-        int64_t sx_fixed = scale_origin(x0 - dx, info.width, dw, step_x);
-        for (int x = x0; x < x1; x++) {
-            int sx = (int)(sx_fixed >> 16);
-            if (sx >= info.width) {
-                sx = info.width - 1;
-            }
-            uint8_t palette_index = src_row[sx];
-            uint8_t alpha = info.alpha[palette_index];
-            if (alpha) {
-                uint16_t color = info.palette[palette_index];
-                if (alpha == 255) {
-                    s3_hd_put_px(c, x, y, color);
-                } else {
-                    uint8_t r, g, b;
-                    rgb565_unpack(color, &r, &g, &b);
-                    s3_hd_blend_px(c, x, y, r, g, b, alpha);
-                }
-            }
-            sx_fixed += step_x;
-        }
-        sy_fixed += step_y;
-    }
-    return true;
+    return s3_hd_draw_p4i_prepared(c, &info, indices, dx, dy, dw, dh);
 }
