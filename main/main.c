@@ -22,6 +22,7 @@
 #include "audio_visual.h"
 #include "led.h"
 #include "ui_pages.h"
+#include "ui_hd_home.h"
 #include "ui_quick_panel.h"
 #include "ui_alert.h"
 #include "ui_toast.h"
@@ -32,6 +33,10 @@
 #include "airplay_esp32.h"
 #include "orientation.h"
 #include "s3_hd_render.h"
+#include "auto_als.h"
+#include "home_model.h"
+#include "butler_service.h"
+#include "mijia_service.h"
 
 /* P0 渲染内核自检（仅编译期，不产生运行代码）：
  * 320x240 RGB565 帧缓冲 = 153600 字节，放 PSRAM。 */
@@ -64,6 +69,22 @@ static bool s_online = false;
 static bool s_screen_off = false;
 static bool s_flip_muted = false;
 
+/*---------------- 摄像头环境光自动亮度（架构文档 §6.3 / §7） ----------------*/
+/* s_brightness 仍是「正常亮屏基准亮度」单一数据源；s_brightness_mp 是限速斜坡
+ * 的定点中间量（千分之一百分点）。自动目标绝不直接写 LEDC。 */
+static int s_auto_target = 100;
+static int s_brightness_mp = 100000;
+static bool s_auto_brightness_enabled = true;   /* 快捷控制页“自动亮度”开关 */
+static int64_t s_manual_hold_until_us = 0;
+static esp_timer_handle_t s_ramp_timer;
+static bool s_ramp_running = false;
+static int64_t s_ramp_last_us = 0;
+
+static void als_notify_screen_state(void)
+{
+    auto_als_notify_screen(s_screen_off, s_screensaver, s_state == UI_STATE_ALERT);
+}
+
 /*---------------- 流程定时器（超时把意图投回总线，状态机全在路由器一处） ----------------*/
 static esp_timer_handle_t s_listen_timer;   // 聆听 5s
 static esp_timer_handle_t s_think_timer;    // 思考 1.5s
@@ -79,14 +100,26 @@ static void timer_cb_dev(void *arg)
     ui_post_evt(UI_EVT_DEVICE_ACK, dev, NULL);   // 模拟回执到达（ui_post_evt 线程安全）
 }
 
+/* 只投事件：真正的 LEDC 写入仍在 mainTask（文档 §10.3）。 */
+static void timer_cb_ramp(void *arg)
+{
+    (void)arg;
+    intent_post(INTENT_T_BACKLIGHT_RAMP, 0);
+}
+
 static void timers_init(void)
 {
     const esp_timer_create_args_t a1 = { .callback = timer_cb_listen, .name = "listen" };
     const esp_timer_create_args_t a2 = { .callback = timer_cb_think,  .name = "think" };
     const esp_timer_create_args_t a3 = { .callback = timer_cb_speak,  .name = "speak" };
+    const esp_timer_create_args_t a4 = { .callback = timer_cb_ramp,   .name = "blramp" };
     ESP_ERROR_CHECK(esp_timer_create(&a1, &s_listen_timer));
     ESP_ERROR_CHECK(esp_timer_create(&a2, &s_think_timer));
     ESP_ERROR_CHECK(esp_timer_create(&a3, &s_speak_timer));
+    if (esp_timer_create(&a4, &s_ramp_timer) != ESP_OK) {
+        s_ramp_timer = NULL;      /* 退化为一次写入，不因自动亮度拖垮整机 */
+        ESP_LOGW(TAG, "背光斜坡定时器创建失败，自动亮度改用直接限幅写入");
+    }
     for (int i = 0; i < 4; i++) {
         const esp_timer_create_args_t ad = { .callback = timer_cb_dev, .arg = (void *)(intptr_t)i, .name = "dev" };
         ESP_ERROR_CHECK(esp_timer_create(&ad, &s_dev_timer[i]));
@@ -482,7 +515,11 @@ static esp_err_t airplay_audio_mute(bool mute) { return bsp_codec_mute_set(mute)
 
 static QueueHandle_t s_airplay_svc_q = NULL;
 
-/* 独立任务起服务：PTP/HAP/mDNS/RTSP 初始化耗时较长，别卡住意图路由 */
+#define AP_SVC_STOP  0
+#define AP_SVC_START 1
+
+/* 独立任务起/停服务：PTP/HAP/mDNS/RTSP 初始化耗时较长，别卡住意图路由。
+ * NET_DOWN 也必须在这里调用公共 airplay_esp32_stop()，不能在 mainTask 阻塞。 */
 static void airplay_service_task(void *arg)
 {
     (void)arg;
@@ -490,6 +527,13 @@ static void airplay_service_task(void *arg)
     for (;;) {
         if (xQueueReceive(s_airplay_svc_q, &cmd, portMAX_DELAY) != pdTRUE) continue;
 
+        if (cmd == AP_SVC_STOP) {
+            if (airplay_esp32_is_running()) {
+                airplay_esp32_stop();
+                ESP_LOGW(TAG, "AirPlay 服务已因断网停止（会话/RTSP/mDNS）");
+            }
+            continue;
+        }
         if (airplay_esp32_is_running()) continue;
 
         /* mDNS 广播依赖 IP：拿到 IP 后可能还要等 mDNS 栈就绪，重试几次 */
@@ -507,10 +551,10 @@ static void airplay_service_task(void *arg)
     }
 }
 
-static void airplay_net_ready(void)
+static void airplay_net_ready(bool up)
 {
     if (s_airplay_svc_q) {
-        uint8_t cmd = 1;
+        uint8_t cmd = up ? AP_SVC_START : AP_SVC_STOP;
         xQueueSend(s_airplay_svc_q, &cmd, 0);
     }
 }
@@ -646,6 +690,110 @@ static void alert_dismiss(void)
     ui_post_evt(UI_EVT_ALERT_HIDE, 0, NULL);
     s_state = UI_STATE_IDLE;
     ui_post_evt(UI_EVT_STATE, s_state, NULL);
+    als_notify_screen_state();
+}
+
+static int clamp_brightness_percent(int v)
+{
+    if (v < 10) return 10;
+    if (v > 100) return 100;
+    return v;
+}
+
+/* mainTask 是唯一 LEDC 写入口（文档 §10.3）。 */
+static void backlight_write(int value)
+{
+    s_brightness = clamp_brightness_percent(value);
+    bsp_display_brightness_set(s_brightness);
+    ui_post_evt(UI_EVT_BRIGHTNESS, s_brightness, NULL);
+}
+
+static void stop_auto_ramp(void)
+{
+    if (s_ramp_running) {
+        esp_timer_stop(s_ramp_timer);
+        s_ramp_running = false;
+    }
+}
+
+/* 熄屏/屏保/告警：冻结在当前整数亮度，自动目标对齐，避免旧目标稍后回写。 */
+static void freeze_auto_ramp(void)
+{
+    bool was_ramping = s_ramp_running;
+    stop_auto_ramp();
+    s_auto_target = s_brightness;
+    s_brightness_mp = s_brightness * 1000;
+    if (was_ramping) {
+        auto_als_notify_pwm_busy(false);
+    }
+}
+
+static void auto_ramp_to(int target)
+{
+    s_auto_target = clamp_brightness_percent(target);
+    if (s_brightness_mp == s_auto_target * 1000) {
+        freeze_auto_ramp();
+        return;
+    }
+    if (!s_ramp_running) {
+        auto_als_notify_pwm_busy(true);
+        s_ramp_last_us = esp_timer_get_time();
+        if (esp_timer_start_periodic(s_ramp_timer, 50 * 1000) == ESP_OK) {
+            s_ramp_running = true;
+        } else {
+            /* 定时器异常时安全退化为一次写入，不把背光留在 0。 */
+            s_brightness_mp = s_auto_target * 1000;
+            backlight_write(s_auto_target);
+            auto_als_notify_pwm_busy(false);
+        }
+    }
+}
+
+static void auto_ramp_step(void)
+{
+    if (!s_ramp_running) {
+        return;
+    }
+    if (s_screen_off || s_screensaver || s_state == UI_STATE_ALERT) {
+        freeze_auto_ramp();
+        return;
+    }
+
+    int64_t now = esp_timer_get_time();
+    int64_t dt = now - s_ramp_last_us;
+    if (dt < 0) dt = 0;
+    if (dt > 200 * 1000) dt = 200 * 1000;      /* 卡顿后不瞬跳 */
+    s_ramp_last_us = now;
+
+    int target_mp = s_auto_target * 1000;
+    int diff = target_mp - s_brightness_mp;
+    if (diff == 0) {
+        stop_auto_ramp();
+        auto_als_notify_pwm_busy(false);
+        return;
+    }
+
+    int rate = (diff > 0) ? CONFIG_HMI_AUTO_ALS_BRIGHTEN_RATE
+                          : CONFIG_HMI_AUTO_ALS_DIM_RATE;
+    int64_t step = (int64_t)rate * 1000 * dt / 1000000;
+    if (step < 1) step = 1;
+
+    if (llabs((long long)diff) <= step) {
+        s_brightness_mp = target_mp;
+    } else {
+        s_brightness_mp += (diff > 0) ? (int)step : -(int)step;
+    }
+
+    int v = (s_brightness_mp + 500) / 1000;
+    v = clamp_brightness_percent(v);
+    if (v != s_brightness) {
+        backlight_write(v);                     /* 整数百分比变化才写 LEDC/UI */
+    }
+
+    if (s_brightness_mp == target_mp) {
+        stop_auto_ramp();
+        auto_als_notify_pwm_busy(false);
+    }
 }
 
 static void intent_router(const intent_t *it)
@@ -668,6 +816,7 @@ static void intent_router(const intent_t *it)
         case INTENT_MUSIC_PREV:
         case INTENT_MUSIC_TOGGLE:
         case INTENT_DEVICE_TOGGLE:
+        case INTENT_DEVICE_SET:
         case INTENT_VOL_SET:
         case INTENT_VOL_UP:
         case INTENT_VOL_DN:
@@ -677,6 +826,7 @@ static void intent_router(const intent_t *it)
         case INTENT_FLIP_DOWN:
         case INTENT_FLIP_UP:
         case INTENT_ALERT_DEMO:
+        case INTENT_ALERT_REAL:
         case INTENT_SCREENSAVER_ENTER:
             return;
         default:
@@ -723,6 +873,7 @@ static void intent_router(const intent_t *it)
         break;
 
     case INTENT_FLIP_DOWN:
+        freeze_auto_ramp();
         s_screen_off = true;
         s_flip_muted = true;
         s_screensaver = false;
@@ -733,33 +884,45 @@ static void intent_router(const intent_t *it)
         ui_post_evt(UI_EVT_DISPLAY_OFF, 1, NULL);
         ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);       // LVGL 任务内隐藏屏保并重置计时
         ui_post_evt(UI_EVT_TOAST, 0, "已静音");
+        als_notify_screen_state();
         ESP_LOGI(TAG, "flip down: mute+screen off");
         break;
 
     case INTENT_FLIP_UP:
         if (!s_screen_off && !s_flip_muted) break;
+        freeze_auto_ramp();
         s_screen_off = false;
         s_flip_muted = false;
         s_screensaver = false;
+        s_auto_target = s_brightness;
+        s_brightness_mp = s_brightness * 1000;
         bsp_display_brightness_set(s_brightness);
         ui_post_evt(UI_EVT_DISPLAY_OFF, 0, NULL);
         ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);
         tone_set_muted(false);
         if (audio_out_airplay_active()) pa_en(1);
         ui_post_evt(UI_EVT_TOAST, 0, "取消静音");
+        auto_als_notify_output(s_brightness);
+        als_notify_screen_state();
         break;
 
     case INTENT_PICKUP:
         if (s_screen_off) break;                     // 朝下熄屏时敲击/搬动不亮屏
+        freeze_auto_ramp();
         s_screensaver = false;
+        s_auto_target = s_brightness;
+        s_brightness_mp = s_brightness * 1000;
         bsp_display_brightness_set(s_brightness);     // 背光恢复/拿起退出屏保
         ui_post_evt(UI_EVT_ACTIVITY, 0, NULL);
+        auto_als_notify_output(s_brightness);
+        als_notify_screen_state();
         break;
 
     case INTENT_SHAKE:
         /* 摇晃 = 下一首（只在音乐页生效，防误触）。
          * AirPlay 会话中 INTENT_MUSIC_NEXT 会转到 DACP，这里不再提前 break。 */
-        if (ui_pages_current() == UI_PAGE_MUSIC) {
+        if (ui_hd_home_current_page() == 1 /* UI_QH_PAGE_MUSIC */ ||
+            ui_pages_current() == UI_PAGE_MUSIC) {
             intent_post(INTENT_MUSIC_NEXT, 0);
         }
         break;
@@ -801,6 +964,8 @@ static void intent_router(const intent_t *it)
         break;
 
     case INTENT_ALERT_DEMO:
+    case INTENT_ALERT_REAL:
+        freeze_auto_ramp();
         s_screen_off = false;                        // 安全告警可打断翻转静音/熄屏
         s_screensaver = false;
         if (s_flip_muted) tone_set_muted(false);
@@ -819,8 +984,11 @@ static void intent_router(const intent_t *it)
         audio_out_set_alert_override(true);          // 先确认停写，再把警笛拉到最大音量
         s_state = UI_STATE_ALERT;
         ui_post_evt(UI_EVT_STATE, s_state, NULL);
-        ui_post_evt(UI_EVT_ALERT_SHOW, 0, NULL);
+        ui_post_evt(UI_EVT_ALERT_SHOW, 0,
+                    it->type == INTENT_ALERT_REAL ? it->text : NULL);
         tone_play(TONE_SIREN);                      // 停写重试期间也不能撤销警笛命令
+        auto_als_notify_output(s_brightness);
+        als_notify_screen_state();
         ESP_LOGI(TAG, "-> ALERT");
         break;
 
@@ -847,9 +1015,13 @@ static void intent_router(const intent_t *it)
     }
 
     case INTENT_BRIGHTNESS_SET:
-        s_brightness = it->payload;
-        if (s_brightness < 10) s_brightness = 10;
-        if (s_brightness > 100) s_brightness = 100;
+        stop_auto_ramp();
+        s_brightness = clamp_brightness_percent(it->payload);
+        s_brightness_mp = s_brightness * 1000;
+        s_auto_target = s_brightness;
+        /* 人工命令：每次拖动/松手都把自动 hold 顺延到 now + N（单调时钟）。 */
+        s_manual_hold_until_us = esp_timer_get_time() +
+            (int64_t)CONFIG_HMI_AUTO_ALS_MANUAL_HOLD_MIN * 60LL * 1000 * 1000;
         /* 能拖到亮度滑条就说明用户正在看屏；清掉可能残留的状态，避免写入被静默跳过。 */
         if (s_screen_off) {
             s_screen_off = false;
@@ -858,21 +1030,70 @@ static void intent_router(const intent_t *it)
         s_screensaver = false;
         bsp_display_brightness_set(s_brightness);
         ui_post_evt(UI_EVT_BRIGHTNESS, s_brightness, NULL);
+        auto_als_notify_manual(s_brightness);
+        als_notify_screen_state();
+        ESP_LOGI(TAG, "manual brightness=%d, auto hold %d min",
+                 s_brightness, CONFIG_HMI_AUTO_ALS_MANUAL_HOLD_MIN);
         break;
 
     case INTENT_NAV_PAGE:
         ui_post_evt(UI_EVT_NAV, it->payload, NULL);
         break;
 
-    case INTENT_DEVICE_TOGGLE:
-        if (it->payload < 0 || it->payload >= 4) break;
-        if (!s_online) {
-            ui_post_evt(UI_EVT_TOAST, 0, "离线不可用");
+    case INTENT_DEVICE_TOGGLE: {
+        /* 旧设备页兼容入口：只读当前快照，转成显式 on/off + generation。
+         * 不再使用 500ms 模拟回执，也不在收到真值前翻转。 */
+        if (it->payload < 0 || it->payload >= HOME_DEVICE_SLOTS) break;
+        home_snapshot_t snap;
+        home_model_copy(&snap);
+        home_device_t d = snap.devices[it->payload];
+        if (!d.present) {
+            ui_post_evt(UI_EVT_TOAST, 0, "等待米家数据");
             break;
         }
-        ui_post_evt(UI_EVT_DEVICE_SPIN, it->payload, NULL);
-        arm(s_dev_timer[it->payload], 500);           // 0.5s 模拟回执
+        if (!d.power_known) {
+            ui_post_evt(UI_EVT_TOAST, 0, "状态待同步");
+            break;
+        }
+        intent_post_device_set(it->payload, !d.power, d.generation);
         break;
+    }
+
+    case INTENT_DEVICE_SET: {
+        mijia_req_result_t r = mijia_request_power(it->payload, it->payload2 != 0,
+                                                   it->generation);
+        const char *msg = NULL;
+        switch (r) {
+        case MIJIA_REQ_OK:
+            break;
+        case MIJIA_REQ_PENDING:
+            msg = "上一指令执行中";
+            break;
+        case MIJIA_REQ_OFFLINE:
+        case MIJIA_REQ_DISABLED:
+            msg = "控制服务离线";
+            break;
+        case MIJIA_REQ_STALE:
+            msg = "设备状态已更新";
+            break;
+        case MIJIA_REQ_NO_DEVICE:
+            msg = "设备不存在";
+            break;
+        case MIJIA_REQ_NO_STATE:
+            msg = "状态待同步";
+            break;
+        case MIJIA_REQ_PUBLISH_FAIL:
+            msg = "发送失败";
+            break;
+        default:
+            msg = "控制失败";
+            break;
+        }
+        if (msg) {
+            ui_post_evt(UI_EVT_DEVICE_RESULT, 0, msg);
+        }
+        break;
+    }
 
     case INTENT_EMOTION:
         ui_post_evt(UI_EVT_EMOTION, 0, it->text);     // 小智协议字符串直达表情映射
@@ -880,13 +1101,20 @@ static void intent_router(const intent_t *it)
 
     case INTENT_SCREENSAVER_ENTER:
         if (s_screen_off) break;
+        freeze_auto_ramp();
         s_screensaver = true;
         bsp_display_brightness_set(s_brightness < 25 ? s_brightness : 25);
+        als_notify_screen_state();
         break;
 
     case INTENT_SCREENSAVER_EXIT:
+        freeze_auto_ramp();
         s_screensaver = false;
+        s_auto_target = s_brightness;
+        s_brightness_mp = s_brightness * 1000;
         if (!s_screen_off) bsp_display_brightness_set(s_brightness);
+        auto_als_notify_output(s_brightness);
+        als_notify_screen_state();
         break;
 
     /*---------------- 网络：Wi-Fi 状态与 SNTP 对时 ----------------*/
@@ -899,7 +1127,9 @@ static void intent_router(const intent_t *it)
         ui_post_evt(UI_EVT_NET_STATE, 1, info);       // 小脸与设备页同步在线状态
         ui_post_evt(UI_EVT_TOAST, 0, "已联网");
         ESP_LOGI(TAG, "net up: %s ip=%s rssi=%d", st.ssid, st.ip, it->payload);
-        airplay_net_ready();                          // 有 IP 了：拉起 AirPlay 服务（RTSP + mDNS）
+        home_model_set_wifi(true);
+        mijia_service_on_net(true);                    // MQTT 重连并重订阅
+        airplay_net_ready(true);                       // 有 IP 了：拉起 AirPlay 服务（RTSP + mDNS）
         break;
     }
 
@@ -908,6 +1138,9 @@ static void intent_router(const intent_t *it)
         for (int i = 0; i < 4; i++) esp_timer_stop(s_dev_timer[i]);
         ui_post_evt(UI_EVT_NET_STATE, 0, "");         // 离线态：点变灰、设置页显示"重连中"
         ui_post_evt(UI_EVT_TOAST, 0, "重连中");
+        home_model_set_wifi(false);                    // MQTT/butler/bridge 健康位各自降级
+        mijia_service_on_net(false);                   // 停发布、pending→unknown
+        airplay_net_ready(false);                      // 服务任务里 stop，不阻塞 mainTask
         ESP_LOGW(TAG, "net down (reason %d)", it->payload);
         break;
 
@@ -1005,6 +1238,40 @@ static void intent_router(const intent_t *it)
         orientation_force_next();
         break;
 
+    /*---------------- 摄像头环境光：自动目标与限速斜坡 ----------------*/
+    case INTENT_AUTO_BRIGHTNESS_TARGET:
+        /* 路由端最终仲裁：采样后、事件到达前用户已手动调光/熄屏/进屏保/告警，
+         * 或用户在快捷控制页关掉自动亮度，一律丢弃旧目标。 */
+        if (!s_auto_brightness_enabled) {
+            ESP_LOGD(TAG, "auto target %d dropped (user off)", it->payload);
+            auto_als_notify_output(s_brightness);
+            break;
+        }
+        if (s_screen_off || s_screensaver || s_state == UI_STATE_ALERT) {
+            ESP_LOGD(TAG, "auto target %d dropped (screen state)", it->payload);
+            auto_als_notify_output(s_brightness);
+            break;
+        }
+        if (esp_timer_get_time() < s_manual_hold_until_us) {
+            ESP_LOGD(TAG, "auto target %d dropped (manual hold)", it->payload);
+            auto_als_notify_output(s_brightness);
+            break;
+        }
+        auto_ramp_to(it->payload);
+        break;
+
+    case INTENT_T_BACKLIGHT_RAMP:
+        auto_ramp_step();
+        break;
+
+    case INTENT_AUTO_BRIGHTNESS_SET:
+        s_auto_brightness_enabled = it->payload != 0;
+        freeze_auto_ramp();
+        auto_als_notify_output(s_brightness);
+        ui_post_evt(UI_EVT_AUTO_BRIGHTNESS, s_auto_brightness_enabled, NULL);
+        ESP_LOGI(TAG, "auto brightness %s", s_auto_brightness_enabled ? "on" : "off");
+        break;
+
     default:
         break;
     }
@@ -1024,9 +1291,11 @@ static void fps_log_cb(void *arg)
 
 void app_main(void)
 {
+    bool apple_home = false;
     /* 0. 总线队列先行（外设任务建起来后随时可投意图）；
      *    音频仲裁层（互斥锁）也必须早于提示音任务，否则开机头几声提示音会被丢弃 */
     intent_bus_init();
+    home_model_init();
     ESP_ERROR_CHECK(audio_out_init());
     orientation_init();   /* 读 NVS 里的「自动旋转」开关（默认开） */
 
@@ -1045,9 +1314,17 @@ void app_main(void)
         ui_fonts_init();          /* 18 号中文字库 → ui_font_cn()；失败自动退回全字库 */
         ui_theme_init();
         lv_obj_t *scr = lv_scr_act();
-        ui_pages_create(scr);             // 小安 → 音乐 → 设备，三页不循环
+        ui_pages_create(scr);             // 旧三页：保留对象供 intent 回调安全访问
+        /* Apple 首页：P0 自绘 Hero + 卡片 + 状态区。成功则隐藏旧页，
+         * 失败则退回旧的 LVGL 三页，保证可启动。 */
+        apple_home = ui_hd_home_create(scr);
+        if (apple_home) {
+            ui_pages_set_visible(false);
+            ui_face_set_display_off(true);   // 旧首页 GIF/表情计时器停止解码
+        }
         ui_status_arc_create();           // layer_top 底缘 4px 全宽语音状态条
-        ui_screensaver_create();          // 独立时钟屏保层，不占页号
+        ui_status_arc_set_visible(!apple_home);
+        if (!apple_home) ui_screensaver_create();  // Apple 首页自带常驻宠物，不叠旧屏保
         ui_alert_init();
         ui_toast_init();
         ui_quick_panel_init();
@@ -1055,7 +1332,9 @@ void app_main(void)
         ui_post_evt(UI_EVT_NET_STATE, 0, "");          // ui_evt 由 LVGL 任务 drain
         ui_post_evt(UI_EVT_VOLUME, s_volume, NULL);
         ui_post_evt(UI_EVT_BRIGHTNESS, s_brightness, NULL);
-        ESP_LOGI(TAG, "[mem] ui built: internal=%u B (largest %u B) PSRAM=%u B",
+        ui_post_evt(UI_EVT_AUTO_BRIGHTNESS, s_auto_brightness_enabled, NULL);
+        ESP_LOGI(TAG, "[mem] ui built (%s): internal=%u B (largest %u B) PSRAM=%u B",
+                 apple_home ? "apple-home" : "legacy-pages",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
@@ -1067,6 +1346,13 @@ void app_main(void)
     boot_key_init();
     gesture_start();
     timers_init();
+
+    /* 摄像头环境光服务：只建任务，不阻塞开机；首次采样在 1s 稳定 + 3s 周期后。
+     * 失败静默降级，不影响 UI/音频/AirPlay。 */
+    if (auto_als_start() != ESP_OK) {
+        ESP_LOGW(TAG, "auto_als 启动失败（自动亮度不可用，手动亮度照常）");
+    }
+    als_notify_screen_state();
 
     /* 5. Wi-Fi + SNTP（异步：连上才投 INTENT_NET_UP，不阻塞 UI 上线） */
     ESP_LOGI(TAG, "[mem] before wifi: internal=%u B (largest %u B)",
@@ -1081,6 +1367,15 @@ void app_main(void)
 
     /* 6. AirPlay 2 接收器（拿 BSP 的 I2S TX 句柄；服务等拿到 IP 后再起） */
     airplay_init();
+
+    /* 6b. 首页网络服务：Host 未配置时静默降级，不影响 UI/音频/AirPlay。
+     * 两个任务只更新 home_model，绝不在绘制线程做 HTTP/MQTT。 */
+    if (!mijia_service_start()) {
+        ESP_LOGW(TAG, "米家 MQTT 未启动（检查 HMI_CHOBIST_HOST 配置）");
+    }
+    if (!butler_service_start()) {
+        ESP_LOGW(TAG, "butler HTTP 未启动（检查 HMI_CHOBIST_HOST 配置）");
+    }
 
 #if CONFIG_HMI_ORIENT_SELFTEST
     orientation_selftest_start();   /* 10s 后自动 0→180→0，验证旋转链路 */

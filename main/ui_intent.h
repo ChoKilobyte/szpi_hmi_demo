@@ -35,6 +35,7 @@ typedef enum {
     INTENT_SHAKE,        // 摇晃 → 音乐页=下一首
     INTENT_PICKUP,       // 拿起 → 背光恢复
     INTENT_ALERT_DEMO,   // BOOT 长按 3s → 告警演示
+    INTENT_ALERT_REAL,   // text = "smoke"/"mijia"：真实 home/alert（与演示同路径）
     INTENT_ALERT_DISMISS,// 解除告警（[知道了] / 告警时短按 BOOT）
     INTENT_VOL_UP,       // 音量+
     INTENT_VOL_DN,       // 音量-
@@ -44,7 +45,8 @@ typedef enum {
     INTENT_MUSIC_PREV,   // 上一首（⏮；>3s 先回本曲开头）
     INTENT_MUSIC_TOGGLE, // 播放/暂停
     INTENT_NAV_PAGE,     // payload = 页号（页点/按键快捷跳转）
-    INTENT_DEVICE_TOGGLE,// payload = 设备序号（设备页开关，模拟回执）
+    INTENT_DEVICE_TOGGLE,// payload = 设备序号（旧设备页，模拟回执；仅兼容保留）
+    INTENT_DEVICE_SET,   // payload = 行号(0..2)，payload2 = 期望 0/1，generation = 快照代际
     /* 网络（wifi_net.c 投递；payload 含义见注释） */
     INTENT_NET_UP,       // payload = RSSI(dBm)：已连上 AP 且拿到 IP
     INTENT_NET_DOWN,     // payload = 断开原因码：掉线（重连由 wifi_net 自行退避）
@@ -68,12 +70,17 @@ typedef enum {
     INTENT_EMOTION,      // text = 小智 emotion 字符串，覆盖式更新表情
     INTENT_SCREENSAVER_ENTER, // 独立屏保层进入：路由器降低背光
     INTENT_SCREENSAVER_EXIT,  // 触摸/拿起/唤醒退出：恢复原亮度
+    /* 摄像头环境光自动亮度（架构文档 §10.3） */
+    INTENT_AUTO_BRIGHTNESS_TARGET, // payload = 10..100：只能由 auto_als 投递
+    INTENT_T_BACKLIGHT_RAMP,       // 内部定时器：mainTask 执行自动限速斜坡
+    INTENT_AUTO_BRIGHTNESS_SET,    // payload = 0/1：快捷控制页自动亮度开关
 } intent_type_t;
 
 typedef struct {
     intent_type_t type;
     int payload;
     int payload2;        // 第二整数负载：进度=总时长(s)，封面=版本号
+    uint32_t generation; // 设备命令绑定快照代际
     char text[64];       // 仅 INTENT_AIRPLAY_META 等携带字符串的意图使用
 } intent_t;
 
@@ -90,11 +97,14 @@ typedef enum {
     UI_EVT_NAV,          // arg1 = 页号
     UI_EVT_VOLUME,       // arg1 = 0..100：音乐页与快捷面板音量同步
     UI_EVT_BRIGHTNESS,   // arg1 = 10..100：快捷面板亮度同步
+    UI_EVT_AUTO_BRIGHTNESS, // arg1 = 0/1：快捷控制页自动亮度开关同步
     UI_EVT_MUSIC_NEXT,   // 曲名横向滑动动画 + 进度清零
     UI_EVT_MUSIC_PREV,   // 上一首（反向滑动）；本地演示用
     UI_EVT_WRAP_TEST,    // arg1 = 1 首页→末页 / 0 末页→首页（HMI_UI_STRESS 回归用）
     UI_EVT_DEVICE_SPIN,  // arg1 = 设备序号：开关变菊花
     UI_EVT_DEVICE_ACK,   // arg1 = 设备序号：模拟回执到达，翻转状态
+    UI_EVT_DEVICE_RESULT,// arg1 = 1 done / 0 error，text = 错误/提示（米家真实回执）
+    UI_EVT_HOME_MODEL,   // 仅内部：模型代际变化，LVGL 任务复制最新快照
     UI_EVT_RIPPLE,       // 聊天页绿色唤醒波纹
     /* 网络 / 时钟 */
     UI_EVT_NET_STATE,    // arg1 = 0 离线 / 1 在线（拿到 IP）；text = "SSID|IP"
@@ -136,6 +146,12 @@ bool intent_post2_text(intent_type_t type, int payload, int payload2, const char
 
 /* 带两个整数负载的意图（进度：位置/时长） */
 bool intent_post2(intent_type_t type, int payload, int payload2);
+
+/* 设备命令：slot + desired + 快照 generation（只在 publish 接受后 pending） */
+bool intent_post_device_set(int slot, bool desired, uint32_t generation);
+
+/* 服务任务 → LVGL：模型代际变化（深度 1 覆盖，只丢中间态不丢最新态） */
+bool ui_model_notify(uint32_t generation);
 
 /* 路由器（mainTask）侧：取意图 */
 bool intent_receive(intent_t *out, TickType_t timeout);

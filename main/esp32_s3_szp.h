@@ -31,6 +31,10 @@
 #define BSP_I2C_FREQ_HZ       100000         // 100kHz
 
 esp_err_t bsp_i2c_init(void);   // 初始化I2C接口
+
+/* 在 BSP 的 I2C0 总线上临时挂载一个设备（调用方负责 i2c_master_bus_rm_device）。
+ * 摄像头适配层用它做上电后的 PID 探测；正式 SCCB 事务仍由 esp_video 持有。 */
+esp_err_t bsp_i2c_add_device(uint8_t dev_addr, i2c_master_dev_handle_t *dev_handle);
 /***************************  I2C ↑  *******************************************/
 /*******************************************************************************/
 
@@ -233,6 +237,23 @@ void bsp_lvgl_start(void);
 
 /***********************************************************/
 /****************    摄像头 ↓   ****************************/
-/* 本 demo 不使用摄像头：CAMERA_EN 固定为 0，相关代码已移除（dvp_pwdn 断电在省电流程处理） */
+/* GC0308 DVP（架构文档《架构_摄像头环境光.md》§2.1）：这里是引脚唯一来源。
+ * 采集由 esp_video 的 /dev/video2 完成；本 BSP 只负责上电/PWDN 与共享 I2C0。 */
+#define BSP_CAM_SCCB_ADDR       (0x21)       /* GC0308 7 位地址 */
+#define BSP_CAM_PID_REG         (0x00)       /* 芯片 ID 寄存器 */
+#define BSP_CAM_PID_EXPECTED    (0x9B)       /* GC0308 PID */
+
+#define BSP_CAM_XCLK            (GPIO_NUM_5)
+#define BSP_CAM_PCLK            (GPIO_NUM_7)
+#define BSP_CAM_VSYNC           (GPIO_NUM_3)
+#define BSP_CAM_HREF            (GPIO_NUM_46)  /* DVP DE */
+#define BSP_CAM_D0              (GPIO_NUM_16)
+#define BSP_CAM_D1              (GPIO_NUM_18)
+#define BSP_CAM_D2              (GPIO_NUM_8)
+#define BSP_CAM_D3              (GPIO_NUM_17)
+#define BSP_CAM_D4              (GPIO_NUM_15)
+#define BSP_CAM_D5              (GPIO_NUM_6)
+#define BSP_CAM_D6              (GPIO_NUM_4)
+#define BSP_CAM_D7              (GPIO_NUM_9)
 /********************    摄像头 ↑   *************************/
 /***********************************************************/

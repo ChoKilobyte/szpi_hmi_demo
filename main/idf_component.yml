@@ -5,6 +5,15 @@ dependencies:
   espressif/esp_lcd_touch_ft5x06: "~1.0.7"  # 触摸屏驱动
   espressif/esp_codec_dev: "~1.6.2"         # 音频 codec 驱动（ES8311/ES7210）；1.6+ 适配 IDF v6 的 esp_driver_* 组件拆分
   espressif/esp_jpeg: "^1.0.0"              # AirPlay 封面 JPEG 解码（支持 1/2、1/4、1/8 缩放）
+  ## 《架构_功能接入新UI》DSH-01：米家 MQTT 与有界 JSON 解析。
+  ## IDF 6.0.1 已不再内置 mqtt/cJSON 组件，统一走 Component Manager。
+  espressif/mqtt: "~1.1.0"                  # home/sensor|command|response|status|alert
+  espressif/cjson: "~1.7.19"                # payload 解析（单条上限 16KiB，但 DOM 仍需 PSRAM 预算）
+  ## 摄像头环境光（架构文档《架构_摄像头环境光.md》§3.2 固定组合）
+  ## esp_video 走 V4L2/DVP，esp_cam_sensor 提供 GC0308 驱动，SCCB 复用 BSP 的 I2C0。
+  espressif/esp_video: "2.6.0"
+  espressif/esp_cam_sensor: "2.7.0"
+  espressif/esp_sccb_intf: "~1.1.0"
   ## Required IDF version
   idf:
     version: ">=5.3"

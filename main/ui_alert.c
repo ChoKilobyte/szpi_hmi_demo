@@ -6,6 +6,7 @@
 
 static lv_obj_t *s_alert;
 static lv_obj_t *s_face;
+static lv_obj_t *s_title;
 
 static void dismiss_cb(lv_event_t *e)
 {
@@ -41,6 +42,7 @@ void ui_alert_init(void)
     ui_face_set_emotion(s_face, "surprised");
 
     lv_obj_t *title = lv_label_create(s_alert);
+    s_title = title;
     lv_obj_set_size(title, 320, 34);
     lv_obj_set_pos(title, 0, 122);
     lv_label_set_text(title, "烟雾报警");
@@ -67,7 +69,15 @@ void ui_alert_init(void)
 
 void ui_alert_show(void)
 {
+    ui_alert_show_reason(NULL);
+}
+
+void ui_alert_show_reason(const char *reason)
+{
     if (s_alert == NULL) return;
+    if (s_title != NULL) {
+        lv_label_set_text(s_title, (reason && reason[0]) ? reason : "烟雾报警");
+    }
     lv_anim_del(s_alert, NULL);
     lv_obj_set_style_opa(s_alert, LV_OPA_TRANSP, 0);
     lv_obj_clear_flag(s_alert, LV_OBJ_FLAG_HIDDEN);

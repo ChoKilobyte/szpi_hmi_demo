@@ -11,6 +11,7 @@ extern "C" {
 #endif
 
 void ui_status_arc_create(void);
+void ui_status_arc_set_visible(bool visible);
 void ui_status_arc_set_state(ui_state_t state);
 void ui_status_arc_set_levels(int mic_rms, int output_rms);
 void ui_status_arc_set_online(bool online);

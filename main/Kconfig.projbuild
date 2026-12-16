@@ -77,4 +77,107 @@ menu "家居智能管家 · 网络配置"
                 3s 后切回 0°，串口会打印每一步的结果。验证完请关闭。
     endmenu
 
+    menu "chobist / 米家桥（局域网服务）"
+        config HMI_CHOBIST_HOST
+            string "chobist 主机（LAN IP 或域名）"
+            default ""
+            help
+                运行 smart_butler（HTTP :5000）和 mijia_bridge（MQTT :1883）
+                的主机地址。必须填 ESP32 能访问到的 LAN IP/域名，不能填
+                127.0.0.1（那指向 ESP32 自己）。留空则 butler/米家服务不启动，
+                首页显示“环境未知/等待米家数据”，其余功能不受影响。
+
+        config HMI_MQTT_PORT
+            int "MQTT broker 端口"
+            range 1 65535
+            default 1883
+
+        config HMI_HTTP_PORT
+            int "butler HTTP 端口"
+            range 1 65535
+            default 5000
+
+        config HMI_MQTT_USERNAME
+            string "MQTT 用户名（可空）"
+            default ""
+
+        config HMI_MQTT_PASSWORD
+            string "MQTT 密码（可空）"
+            default ""
+
+        config HMI_MQTT_CLIENT_ID
+            string "MQTT client_id 前缀"
+            default "xiaoan_esp32s3"
+            help
+                最终 client_id 会追加芯片 MAC 后 3 字节，保证多台终端唯一。
+                协议只要求稳定唯一，不需要与 mijia_bridge 相同。
+
+        config HMI_MIJIA_DEVICE_1
+            string "设备卡固定显示设备名 1（可空）"
+            default ""
+        config HMI_MIJIA_DEVICE_2
+            string "设备卡固定显示设备名 2（可空）"
+            default ""
+        config HMI_MIJIA_DEVICE_3
+            string "设备卡固定显示设备名 3（可空）"
+            default ""
+    endmenu
+
+    menu "摄像头环境光自动亮度"
+        config HMI_AUTO_ALS_ENABLED
+            bool "启用摄像头环境光自动亮度"
+            default y
+            help
+                复用 GC0308 DVP 摄像头间歇采样（QQVGA 灰度）估计环境光，
+                经滑动平均/迟滞/限速后写入现有背光路径。关闭时不创建任务，
+                摄像头保持 PWDN 断电。
+
+        config HMI_AUTO_ALS_SAMPLE_PERIOD_MS
+            int "有效采样周期（ms）"
+            range 2000 5000
+            default 3000
+            help
+                从上一次有效样本完成起计时；不含上电/恢复后的准备帧。
+
+        config HMI_AUTO_ALS_MANUAL_HOLD_MIN
+            int "手动滑条后暂停自动（分钟）"
+            range 1 30
+            default 5
+
+        config HMI_AUTO_ALS_FILTER_WINDOW
+            int "滑动平均窗口（样本数）"
+            range 3 9
+            default 5
+
+        config HMI_AUTO_ALS_ERROR_BACKOFF_MS
+            int "连续失败退避（ms）"
+            range 5000 300000
+            default 30000
+
+        config HMI_AUTO_ALS_SETTLE_MS
+            int "背光稳定后等待采样（ms）"
+            range 200 3000
+            default 1000
+
+        config HMI_AUTO_ALS_BRIGHTEN_DEADBAND
+            int "增亮死区（百分点）"
+            range 0 20
+            default 4
+
+        config HMI_AUTO_ALS_DIM_DEADBAND
+            int "减亮死区（百分点）"
+            range 0 20
+            default 5
+
+        config HMI_AUTO_ALS_BRIGHTEN_RATE
+            int "增亮速率上限（百分点/秒）"
+            range 1 100
+            default 20
+
+        config HMI_AUTO_ALS_DIM_RATE
+            int "减亮速率上限（百分点/秒）"
+            range 1 100
+            default 8
+    endmenu
+
 endmenu

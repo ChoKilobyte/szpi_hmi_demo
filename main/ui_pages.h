@@ -20,6 +20,8 @@ void ui_pages_goto(int idx, bool anim);
 int ui_pages_current(void);
 /* 旧压力测试入口保留：现在验证原生边界回弹，不再循环。 */
 void ui_pages_test_wrap(int to_last);
+/* Apple 首页可见性：false 时旧页保留对象但不绘制/不接触摸。 */
+void ui_pages_set_visible(bool visible);
 
 #ifdef __cplusplus
 }

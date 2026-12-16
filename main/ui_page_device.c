@@ -27,6 +27,8 @@ static lv_obj_t *s_dot[DEV_COUNT];
 static lv_obj_t *s_pending[DEV_COUNT];
 static lv_obj_t *s_ack[DEV_COUNT];
 static bool s_on[DEV_COUNT] = { true, false, true, false };
+static bool s_present[DEV_COUNT] = { true, true, true, false };
+static bool s_known[DEV_COUNT] = { true, true, true, false };
 static bool s_online = true;
 
 static void zoom_exec(void *var, int32_t value)
@@ -59,8 +61,9 @@ static void ack_fade_ready(lv_anim_t *a)
 
 static void card_refresh(int id)
 {
-    lv_color_t color = s_on[id] ? lv_color_hex(0x2B2B33) : lv_color_hex(0xE6EAF0);
-    lv_obj_set_style_bg_color(s_card[id], s_on[id] ? lv_color_hex(0xFFF1E0) : lv_color_hex(0x232830), 0);
+    bool on = s_known[id] && s_on[id];
+    lv_color_t color = on ? lv_color_hex(0x2B2B33) : lv_color_hex(0xE6EAF0);
+    lv_obj_set_style_bg_color(s_card[id], on ? lv_color_hex(0xFFF1E0) : lv_color_hex(0x232830), 0);
     for (int i = 0; i < s_icon_part_count[id]; i++) {
         icon_part_t *part = &s_icon_part[id][i];
         if (part->type == ICON_PART_BG) {
@@ -71,10 +74,10 @@ static void card_refresh(int id)
             lv_obj_set_style_line_color(part->obj, color, 0);
         }
     }
-    lv_obj_set_style_bg_color(s_dot[id], s_on[id] ? UI_COLOR_LISTEN : UI_COLOR_TRACK, 0);
+    lv_obj_set_style_bg_color(s_dot[id], on ? UI_COLOR_LISTEN : UI_COLOR_TRACK, 0);
     lv_obj_set_style_shadow_color(s_dot[id], UI_COLOR_LISTEN, 0);
-    lv_obj_set_style_shadow_width(s_dot[id], s_on[id] ? 12 : 0, 0);
-    lv_obj_set_style_shadow_opa(s_dot[id], s_on[id] ? LV_OPA_60 : LV_OPA_TRANSP, 0);
+    lv_obj_set_style_shadow_width(s_dot[id], on ? 12 : 0, 0);
+    lv_obj_set_style_shadow_opa(s_dot[id], on ? LV_OPA_60 : LV_OPA_TRANSP, 0);
 }
 
 static void icon_register(int id, lv_obj_t *obj, icon_part_type_t type)
@@ -219,12 +222,37 @@ void ui_page_device_ack(int dev_id)
     lv_anim_start(&a);
 }
 
+void ui_page_device_apply_snapshot(const home_snapshot_t *snap)
+{
+    if (snap == NULL) return;
+    for (int i = 0; i < DEV_COUNT; i++) {
+        if (i >= HOME_DEVICE_SLOTS || !snap->devices[i].present) {
+            s_present[i] = false;
+            s_known[i] = false;
+            if (s_card[i]) lv_obj_add_flag(s_card[i], LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        const home_device_t *d = &snap->devices[i];
+        s_present[i] = true;
+        s_known[i] = d->power_known;
+        s_on[i] = d->power;
+        if (s_card[i]) lv_obj_clear_flag(s_card[i], LV_OBJ_FLAG_HIDDEN);
+        card_refresh(i);
+        if (d->pending) {
+            ui_page_device_show_spin(i);
+        } else {
+            lv_obj_add_flag(s_pending[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
 void ui_page_device_set_online(bool online)
 {
     s_online = online;
     for (int i = 0; i < DEV_COUNT; i++) {
         lv_obj_set_style_opa(s_card[i], online ? LV_OPA_COVER : LV_OPA_60, 0);
         if (!online) lv_obj_add_flag(s_pending[i], LV_OBJ_FLAG_HIDDEN);
+        if (!s_present[i]) lv_obj_add_flag(s_card[i], LV_OBJ_FLAG_HIDDEN);
     }
 }
 

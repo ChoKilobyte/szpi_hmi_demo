@@ -1011,6 +1011,54 @@ CONFIG_HMI_ORIENT_OFFSET_DEG=90
 # default:
 # CONFIG_HMI_ORIENT_SELFTEST is not set
 # end of 屏幕方向（姿态自动旋转）
+
+#
+# chobist / 米家桥（局域网服务）
+#
+# default:
+CONFIG_HMI_CHOBIST_HOST=""
+# default:
+CONFIG_HMI_MQTT_PORT=1883
+# default:
+CONFIG_HMI_HTTP_PORT=5000
+# default:
+CONFIG_HMI_MQTT_USERNAME=""
+# default:
+CONFIG_HMI_MQTT_PASSWORD=""
+# default:
+CONFIG_HMI_MQTT_CLIENT_ID="xiaoan_esp32s3"
+# default:
+CONFIG_HMI_MIJIA_DEVICE_1=""
+# default:
+CONFIG_HMI_MIJIA_DEVICE_2=""
+# default:
+CONFIG_HMI_MIJIA_DEVICE_3=""
+# end of chobist / 米家桥（局域网服务）
+
+#
+# 摄像头环境光自动亮度
+#
+# default:
+CONFIG_HMI_AUTO_ALS_ENABLED=y
+# default:
+CONFIG_HMI_AUTO_ALS_SAMPLE_PERIOD_MS=3000
+# default:
+CONFIG_HMI_AUTO_ALS_MANUAL_HOLD_MIN=5
+# default:
+CONFIG_HMI_AUTO_ALS_FILTER_WINDOW=5
+# default:
+CONFIG_HMI_AUTO_ALS_ERROR_BACKOFF_MS=30000
+# default:
+CONFIG_HMI_AUTO_ALS_SETTLE_MS=1000
+# default:
+CONFIG_HMI_AUTO_ALS_BRIGHTEN_DEADBAND=4
+# default:
+CONFIG_HMI_AUTO_ALS_DIM_DEADBAND=5
+# default:
+CONFIG_HMI_AUTO_ALS_BRIGHTEN_RATE=20
+# default:
+CONFIG_HMI_AUTO_ALS_DIM_RATE=8
+# end of 摄像头环境光自动亮度
 # end of 家居智能管家 · 网络配置
 
 #
@@ -3700,6 +3748,32 @@ CONFIG_WL_SECTOR_SIZE=4096
 # end of Wear Levelling
 
 #
+# cJSON
+#
+# default:
+CONFIG_CJSON_NESTING_LIMIT=1000
+# default:
+CONFIG_CJSON_CIRCULAR_LIMIT=10000
+# end of cJSON
+
+#
+# CMake Utilities
+#
+# default:
+# CONFIG_CU_RELINKER_ENABLE is not set
+# default:
+# CONFIG_CU_DIAGNOSTICS_COLOR_NEVER is not set
+# default:
+CONFIG_CU_DIAGNOSTICS_COLOR_ALWAYS=y
+# default:
+# CONFIG_CU_DIAGNOSTICS_COLOR_AUTO is not set
+# default:
+# CONFIG_CU_GCC_LTO_ENABLE is not set
+# default:
+# CONFIG_CU_GCC_STRING_1BYTE_ALIGN is not set
+# end of CMake Utilities
+
+#
 # Audio Codec Configuration
 #
 
@@ -3778,6 +3852,122 @@ CONFIG_AUDIO_ENCODER_G722_SUPPORT=y
 # end of Audio Codec Configuration
 
 #
+# Espressif Camera Sensors Configurations
+#
+
+#
+# Camera Sensor Configuration
+#
+
+#
+# Select and Set Camera Sensor
+#
+# default:
+# CONFIG_CAMERA_BF20A6 is not set
+# default:
+# CONFIG_CAMERA_BF3031 is not set
+# default:
+# CONFIG_CAMERA_BF3045 is not set
+# default:
+# CONFIG_CAMERA_BF3901 is not set
+# default:
+# CONFIG_CAMERA_BF3925 is not set
+# default:
+# CONFIG_CAMERA_BF3A03 is not set
+CONFIG_CAMERA_GC0308=y
+
+#
+# Auto detect GC0308
+#
+CONFIG_CAMERA_GC0308_AUTO_DETECT_DVP_INTERFACE_SENSOR=y
+# end of Auto detect GC0308
+
+#
+# Choose supported formats for DVP interface
+#
+CONFIG_CAMERA_GC0308_DVP_GRAY_320X240_20FPS=y
+# default:
+# CONFIG_CAMERA_GC0308_DVP_GRAY_640X480_16FPS is not set
+# default:
+# CONFIG_CAMERA_GC0308_DVP_RGB565_BE_320X240_20FPS is not set
+# default:
+# CONFIG_CAMERA_GC0308_DVP_RGB565_BE_640X480_16FPS is not set
+# default:
+# CONFIG_CAMERA_GC0308_DVP_YUV422_320X240_20FPS is not set
+# default:
+# CONFIG_CAMERA_GC0308_DVP_YUV422_640X480_16FPS is not set
+# default:
+# CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_320X240_20FPS is not set
+# CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_640X480_16FPS is not set
+# end of Choose supported formats for DVP interface
+
+CONFIG_CAMERA_GC0308_DVP_DEFAULT_FMT_GRAY_320X240_20FPS=y
+# default:
+CONFIG_CAMERA_GC0308_DVP_IF_FORMAT_INDEX_DEFAULT=4
+# default:
+# CONFIG_CAMERA_GC032A is not set
+# default:
+# CONFIG_CAMERA_GC2145 is not set
+# default:
+# CONFIG_CAMERA_LT6911 is not set
+# default:
+# CONFIG_CAMERA_MT9D111 is not set
+# default:
+# CONFIG_CAMERA_OV2640 is not set
+# default:
+# CONFIG_CAMERA_OV3640 is not set
+# default:
+# CONFIG_CAMERA_OV3660 is not set
+# default:
+# CONFIG_CAMERA_OV5640 is not set
+# default:
+# CONFIG_CAMERA_SC030IOT is not set
+# default:
+# CONFIG_CAMERA_SC101IOT is not set
+# default:
+# CONFIG_CAMERA_SC121AT is not set
+# default:
+# CONFIG_CAMERA_SC2336 is not set
+# default:
+# CONFIG_CAMERA_SP0A39 is not set
+# end of Select and Set Camera Sensor
+# end of Camera Sensor Configuration
+
+#
+# Camera XCLK Generator Configuration
+#
+# default:
+CONFIG_CAMERA_XCLK_USE_LEDC=y
+# end of Camera XCLK Generator Configuration
+
+#
+# Camera Motor Control Configuration
+#
+# default:
+# CONFIG_CAM_MOTOR_DW9714 is not set
+# end of Camera Motor Control Configuration
+
+CONFIG_CAM_CTRL_DVP_ENABLE=y
+CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=8192
+# default:
+CONFIG_CAM_CTRL_DVP_TASK_STACK_SIZE=3072
+# default:
+CONFIG_CAM_CTRL_DVP_LOG_ENABLE=y
+# CONFIG_CAM_CTRL_SPI_ENABLE is not set
+# default:
+CONFIG_CAMERA_SENSOR_MOTOR_DETECT_METHOD_DYNAMIC_LINK=y
+# default:
+# CONFIG_CAMERA_SENSOR_MOTOR_DETECT_METHOD_STATIC_STORE is not set
+
+#
+# Camera IRCUT Control Configuration
+#
+# default:
+# CONFIG_CAM_IRCUT_AP1511B is not set
+# end of Camera IRCUT Control Configuration
+# end of Espressif Camera Sensors Configurations
+
+#
 # Audio Codec Device Configuration
 #
 # default:
@@ -3827,6 +4017,31 @@ CONFIG_ESP_LCD_TOUCH_MAX_POINTS=5
 # default:
 CONFIG_ESP_LCD_TOUCH_MAX_BUTTONS=1
 # end of ESP LCD TOUCH
+
+#
+# Espressif SCCB Configurations
+#
+# default:
+CONFIG_ESP_SCCB_TRANS_TIMEOUT_DEFAULT=500
+# end of Espressif SCCB Configurations
+
+#
+# Espressif Video Configuration
+#
+# default:
+CONFIG_ESP_VIDEO_CHECK_PARAMETERS=y
+# default:
+CONFIG_ESP_VIDEO_STREAM_STOP_DRAIN_FRAMES=1
+CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE=y
+# CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE is not set
+# default:
+# CONFIG_ESP_VIDEO_USE_CUSTOMIZED_ESP_H264_VERSION is not set
+
+#
+# Video Data Preprocessing
+#
+# end of Video Data Preprocessing
+# end of Espressif Video Configuration
 
 #
 # libsodium
@@ -3897,6 +4112,100 @@ CONFIG_MDNS_PREDEF_NETIF_AP=y
 CONFIG_MDNS_PREDEF_NETIF_ETH=y
 # end of MDNS Predefined interfaces
 # end of mDNS
+
+#
+# ESP-MQTT Configurations
+#
+# default:
+CONFIG_MQTT_PROTOCOL_311=y
+# default:
+# CONFIG_MQTT_PROTOCOL_5 is not set
+# default:
+CONFIG_MQTT_TRANSPORT_SSL=y
+# default:
+CONFIG_MQTT_TRANSPORT_WEBSOCKET=y
+# default:
+CONFIG_MQTT_TRANSPORT_WEBSOCKET_SECURE=y
+# default:
+# CONFIG_MQTT_MSG_ID_INCREMENTAL is not set
+# default:
+# CONFIG_MQTT_SKIP_PUBLISH_IF_DISCONNECTED is not set
+# default:
+# CONFIG_MQTT_REPORT_DELETED_MESSAGES is not set
+# default:
+# CONFIG_MQTT_USE_CUSTOM_CONFIG is not set
+# default:
+# CONFIG_MQTT_TASK_CORE_SELECTION_ENABLED is not set
+# default:
+# CONFIG_MQTT_BUFFERS_ON_EXTERNAL_MEMORY is not set
+# default:
+# CONFIG_MQTT_TASK_STACK_ON_EXTERNAL_MEMORY is not set
+# default:
+# CONFIG_MQTT_CUSTOM_OUTBOX is not set
+# end of ESP-MQTT Configurations
+
+#
+# USB-OTG
+#
+# default:
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=256
+# default:
+CONFIG_USB_HOST_HW_BUFFER_BIAS_BALANCED=y
+# default:
+# CONFIG_USB_HOST_HW_BUFFER_BIAS_IN is not set
+# default:
+# CONFIG_USB_HOST_HW_BUFFER_BIAS_PERIODIC_OUT is not set
+
+#
+# Hub Driver Configuration
+#
+
+#
+# Root Port configuration
+#
+# default:
+CONFIG_USB_HOST_DEBOUNCE_DELAY_MS=250
+# default:
+CONFIG_USB_HOST_RESET_HOLD_MS=30
+# default:
+CONFIG_USB_HOST_RESET_RECOVERY_MS=30
+# default:
+CONFIG_USB_HOST_SET_ADDR_RECOVERY_MS=10
+# default:
+CONFIG_USB_HOST_RESUME_HOLD_MS=30
+# default:
+CONFIG_USB_HOST_RESUME_RECOVERY_MS=20
+# default:
+CONFIG_USB_HOST_SUSPEND_ENTRY_MS=20
+# end of Root Port configuration
+
+# default:
+# CONFIG_USB_HOST_HUBS_SUPPORTED is not set
+# end of Hub Driver Configuration
+
+#
+# Power management
+#
+# end of Power management
+
+# default:
+# CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK is not set
+# default:
+CONFIG_USB_OTG_SUPPORTED=y
+# end of USB-OTG
+
+#
+# USB HOST UVC
+#
+# default:
+# CONFIG_UVC_PRINTF_CONFIGURATION_DESCRIPTOR is not set
+# default:
+CONFIG_UVC_INTERVAL_ARRAY_SIZE=3
+# default:
+CONFIG_UVC_CHECK_PAYLOAD_HEADER_EOH=y
+# default:
+CONFIG_UVC_CHECK_PAYLOAD_HEADER_ERR=y
+# end of USB HOST UVC
 
 #
 # LVGL configuration
@@ -4613,4 +4922,8 @@ CONFIG_SPI_FLASH_WRITING_DANGEROUS_REGIONS_ABORTS=y
 CONFIG_SUPPRESS_SELECT_DEBUG_OUTPUT=y
 # CONFIG_SUPPORT_TERMIOS is not set
 CONFIG_SEMIHOSTFS_MAX_MOUNT_POINTS=1
+CONFIG_CAMERA_GC0308_DVP_GRAY_320x240_20FPS=y
+# CONFIG_CAMERA_GC0308_DVP_GRAY_640x480_16FPS is not set
+# CONFIG_CAMERA_GC0308_DVP_YUV422_320x240_20FPS is not set
+# CONFIG_CAMERA_GC0308_DVP_YUV422_640x480_16FPS is not set
 # End of deprecated options

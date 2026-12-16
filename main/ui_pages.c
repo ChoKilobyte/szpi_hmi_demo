@@ -14,6 +14,7 @@
 
 static lv_obj_t *s_cont;
 static lv_obj_t *s_dots[UI_PAGE_COUNT];
+static lv_obj_t *s_dot_hits[UI_PAGE_COUNT];
 static int s_cur_page;
 static int s_guide_phase;       /* 0=结束，1=露出下一页，2=回位 */
 
@@ -169,6 +170,7 @@ void ui_pages_create(lv_obj_t *parent)
         lv_obj_set_style_pad_all(hit, 0, 0);
         lv_obj_clear_flag(hit, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_event_cb(hit, dot_click_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        s_dot_hits[i] = hit;
         s_dots[i] = lv_obj_create(hit);
         lv_obj_set_size(s_dots[i], 6, i == 0 ? 20 : 7);
         lv_obj_set_style_radius(s_dots[i], 3, 0);
@@ -180,4 +182,20 @@ void ui_pages_create(lv_obj_t *parent)
     s_cur_page = UI_PAGE_HOME;
     dots_refresh();
     first_guide();
+}
+
+
+/* Apple 首页覆盖时，旧三页与页点只保留对象（intent 回调仍可安全访问），
+ * 不再参与绘制与触摸；恢复时一并显示。 */
+void ui_pages_set_visible(bool visible)
+{
+    if (s_cont) {
+        if (visible) lv_obj_clear_flag(s_cont, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_cont, LV_OBJ_FLAG_HIDDEN);
+    }
+    for (int i = 0; i < UI_PAGE_COUNT; i++) {
+        if (s_dot_hits[i] == NULL) continue;
+        if (visible) lv_obj_clear_flag(s_dot_hits[i], LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_dot_hits[i], LV_OBJ_FLAG_HIDDEN);
+    }
 }

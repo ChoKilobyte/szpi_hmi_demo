@@ -1,0 +1,13 @@
+# Target labels
+ bootloader
+# Source files and their labels
+/home/chobytes/worktrees/hd-p0/build-alsfix/CMakeFiles/bootloader
+/home/chobytes/worktrees/hd-p0/build-alsfix/CMakeFiles/bootloader.rule
+/home/chobytes/worktrees/hd-p0/build-alsfix/CMakeFiles/bootloader-complete.rule
+/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-build.rule
+/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-configure.rule
+/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-download.rule
+/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-install.rule
+/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-mkdir.rule
+/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-patch.rule
+/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-update.rule

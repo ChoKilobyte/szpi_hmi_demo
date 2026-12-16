@@ -97,6 +97,13 @@ void ui_status_arc_create(void)
     status_timer_sync();
 }
 
+void ui_status_arc_set_visible(bool visible)
+{
+    if (s_bar == NULL) return;
+    if (visible) lv_obj_clear_flag(s_bar, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(s_bar, LV_OBJ_FLAG_HIDDEN);
+}
+
 void ui_status_arc_set_state(ui_state_t state)
 {
     s_state = state;

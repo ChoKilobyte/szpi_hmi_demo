@@ -1,0 +1,43 @@
+{
+	"sources" : 
+	[
+		{
+			"file" : "/home/chobytes/worktrees/hd-p0/build-alsfix/CMakeFiles/bootloader"
+		},
+		{
+			"file" : "/home/chobytes/worktrees/hd-p0/build-alsfix/CMakeFiles/bootloader.rule"
+		},
+		{
+			"file" : "/home/chobytes/worktrees/hd-p0/build-alsfix/CMakeFiles/bootloader-complete.rule"
+		},
+		{
+			"file" : "/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-build.rule"
+		},
+		{
+			"file" : "/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-configure.rule"
+		},
+		{
+			"file" : "/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-download.rule"
+		},
+		{
+			"file" : "/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-install.rule"
+		},
+		{
+			"file" : "/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-mkdir.rule"
+		},
+		{
+			"file" : "/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-patch.rule"
+		},
+		{
+			"file" : "/home/chobytes/worktrees/hd-p0/build-alsfix/bootloader-prefix/src/bootloader-stamp/bootloader-update.rule"
+		}
+	],
+	"target" : 
+	{
+		"labels" : 
+		[
+			"bootloader"
+		],
+		"name" : "bootloader"
+	}
+}

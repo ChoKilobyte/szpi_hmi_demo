@@ -2,6 +2,7 @@
 #include "esp32_s3_szp.h"
 #include "airplay_esp32.h"
 #include "esp_timer.h"
+#include "freertos/semphr.h"
 
 
 static const char *TAG = "esp32_s3_szp";
@@ -31,7 +32,7 @@ i2c_master_bus_handle_t bsp_i2c_get_bus(void)
 }
 
 // 在I2C总线上挂载一个设备
-static esp_err_t bsp_i2c_add_device(uint8_t dev_addr, i2c_master_dev_handle_t *dev_handle)
+esp_err_t bsp_i2c_add_device(uint8_t dev_addr, i2c_master_dev_handle_t *dev_handle)
 {
     const i2c_device_config_t dev_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
@@ -170,6 +171,12 @@ void qmi8658_fetch_angleFromAcc(t_sQMI8658 *p)
 
 static i2c_master_dev_handle_t pca9557_dev_handle = NULL;
 
+/* PCA9557 输出口是「读—改—写」组合事务：I2C 驱动的事务锁只能保护单次传输，
+ * 不能保护读到写之间的窗口。LCD_CS/PA_EN/DVP_PWDN 三个 bit 必须共用同一把锁，
+ * 并用影子值避免回读期间被其它任务改掉。 */
+static SemaphoreHandle_t pca9557_lock = NULL;
+static uint8_t pca9557_out_shadow = 0x05;   /* LCD_CS=1, PA_EN=0, DVP_PWDN=1 */
+
 // 读取PCA9557寄存器的值
 esp_err_t pca9557_register_read(uint8_t reg_addr, uint8_t *data, size_t len)
 {
@@ -190,21 +197,34 @@ void pca9557_init(void)
     if (pca9557_dev_handle == NULL) {
         ESP_ERROR_CHECK(bsp_i2c_add_device(PCA9557_SENSOR_ADDR, &pca9557_dev_handle));
     }
+    if (pca9557_lock == NULL) {
+        pca9557_lock = xSemaphoreCreateMutex();
+    }
     // 写入控制引脚默认值 DVP_PWDN=1  PA_EN = 0  LCD_CS = 1
-    pca9557_register_write_byte(PCA9557_OUTPUT_PORT, 0x05);  
+    pca9557_out_shadow = 0x05;
+    pca9557_register_write_byte(PCA9557_OUTPUT_PORT, pca9557_out_shadow);
     // 把PCA9557芯片的IO1 IO1 IO2设置为输出 其它引脚保持默认的输入
-    pca9557_register_write_byte(PCA9557_CONFIGURATION_PORT, 0xf8); 
+    pca9557_register_write_byte(PCA9557_CONFIGURATION_PORT, 0xf8);
 }
 
 // 设置PCA9557芯片的某个IO引脚输出高低电平
 esp_err_t pca9557_set_output_state(uint8_t gpio_bit, uint8_t level)
 {
-    uint8_t data;
-    esp_err_t res = ESP_FAIL;
+    esp_err_t res;
 
-    pca9557_register_read(PCA9557_OUTPUT_PORT, &data, 1);
-    res = pca9557_register_write_byte(PCA9557_OUTPUT_PORT, SET_BITS(data, gpio_bit, level));
+    if (pca9557_lock && xSemaphoreTake(pca9557_lock, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
 
+    uint8_t next = SET_BITS(pca9557_out_shadow, gpio_bit, level);
+    res = pca9557_register_write_byte(PCA9557_OUTPUT_PORT, next);
+    if (res == ESP_OK) {
+        pca9557_out_shadow = next;
+    }
+
+    if (pca9557_lock) {
+        xSemaphoreGive(pca9557_lock);
+    }
     return res;
 }
 
@@ -270,12 +290,12 @@ esp_err_t bsp_display_brightness_set(int brightness_percent)
         brightness_percent = 0;
     }
 
-    ESP_LOGI(TAG, "Setting LCD backlight: %d%%", brightness_percent);
+    ESP_LOGD(TAG, "Setting LCD backlight: %d%%", brightness_percent);
     // LEDC resolution set to 10bits, thus: 100% = 1023
     uint32_t duty_cycle = (1023 * brightness_percent) / 100;
     ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, LCD_LEDC_CH, duty_cycle));
     ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE, LCD_LEDC_CH));
-    ESP_LOGI(TAG, "LEDC backlight written: channel=%d duty=%lu/1023",
+    ESP_LOGD(TAG, "LEDC backlight written: channel=%d duty=%lu/1023",
              LCD_LEDC_CH, (unsigned long)duty_cycle);
 
     return ESP_OK;

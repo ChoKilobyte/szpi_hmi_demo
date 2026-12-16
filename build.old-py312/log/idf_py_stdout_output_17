@@ -1,0 +1,22 @@
+Command: ninja size
+[0/1] cd /home/chobytes/worktrees/hd-p0/build && /home/chobytes/.espressif/tools/cmake/4.0.3/bin/cmake -D "IDF_SIZE_TOOL=/home/chobytes/.local/bin/python3.12;-m;esp_idf_size" -D MAP_FILE=/home/chobytes/worktrees/hd-p0/build/szpi_hmi_demo.map -D OUTPUT_JSON= -P /home/chobytes/esp/esp-idf/tools/cmake/run_size_tool.cmake
+                           Memory Type Usage Summary                            
+┏━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┓
+┃ Memory            ┃              ┃          ┃                ┃               ┃
+┃ Type/Section      ┃ Used [bytes] ┃ Used [%] ┃ Remain [bytes] ┃ Total [bytes] ┃
+┡━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━┩
+│ Flash Data        │      8653880 │          │                │               │
+│    .rodata        │      8653624 │          │                │               │
+│    .appdesc       │          256 │          │                │               │
+│ Flash Code        │      1400410 │          │                │               │
+│    .text          │      1400410 │          │                │               │
+│ DIRAM             │       161360 │    47.21 │         180400 │        341760 │
+│    .text          │       101295 │    29.64 │                │               │
+│    .bss           │        34440 │    10.08 │                │               │
+│    .data          │        24597 │      7.2 │                │               │
+│    .vectors       │         1028 │      0.3 │                │               │
+│ RTC SLOW          │           36 │     0.44 │           8156 │          8192 │
+│    .force_slow    │           36 │     0.44 │                │               │
+│ RTC FAST          │           24 │     0.29 │           8168 │          8192 │
+│    .rtc_reserved  │           24 │     0.29 │                │               │
+└───────────────────┴──────────────┴──────────┴────────────────┴───────────────┘
