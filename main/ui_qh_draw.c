@@ -113,13 +113,6 @@ void qh_dot(s3_hd_canvas_t *c, int cx, int cy, int d, uint16_t color, uint8_t al
     }
 }
 
-void qh_fill_bg(s3_hd_canvas_t *c)
-{
-    s3_hd_fill_rect(c, 0, 0, S3_HD_WIDTH, S3_HD_HEIGHT, QH_BG);
-}
-
-/* ------------------------------- 瓷卡/纹样 ------------------------------- */
-
 void qh_card(s3_hd_canvas_t *c, int x, int y, int w, int h, int r,
              bool corners, bool inner_line)
 {
@@ -576,16 +569,6 @@ void qh_icon_device(s3_hd_canvas_t *c, int x, int y, int size, const char *type,
     } else {
         icon_generic(c, x, y, size, color, alpha);
     }
-}
-
-void qh_icon_chevron(s3_hd_canvas_t *c, int x, int y, int size, bool left,
-                     uint16_t color, uint8_t alpha)
-{
-    int mid = y + size / 2;
-    int x0 = left ? x + size * 3 / 4 : x + size / 4;
-    int x1 = left ? x + size / 4 : x + size * 3 / 4;
-    qh_line(c, x0, y + size / 6, x1, mid, color, alpha);
-    qh_line(c, x1, mid, x0, y + size - size / 6, color, alpha);
 }
 
 void qh_icon_transport(s3_hd_canvas_t *c, int cx, int cy, int kind, bool playing,

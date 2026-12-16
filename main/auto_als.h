@@ -61,9 +61,6 @@ void auto_als_notify_screen(bool screen_off, bool screensaver, bool alert);
 /* 人工亮度命令：对齐算法基准并重新计算手动 hold（默认 5min）。 */
 void auto_als_notify_manual(int brightness);
 
-/* 自动/手动 PWM 已稳定（斜坡结束）：暂停有效采样 1s，避免屏幕自反馈。 */
-void auto_als_notify_settled(void);
-
 /* 自动斜坡进行中：暂停有效采样，直到 busy=false 后再稳定 1s。 */
 void auto_als_notify_pwm_busy(bool busy);
 

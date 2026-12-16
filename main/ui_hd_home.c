@@ -28,8 +28,6 @@
 #include "ui_qh_draw.h"
 #include "ui_qh_lvtext.h"
 #include "ui_qh_pages.h"
-#include "ui_quick_panel.h"
-#include "ui_screensaver.h"
 #include "ui_theme.h"
 
 static const char *TAG = "hd_home";
@@ -1413,7 +1411,6 @@ static void touch_cb(lv_event_t *e)
     }
 
     if (code == LV_EVENT_PRESSED) {
-        ui_screensaver_activity();
         if (s_detail_open || s_page_anim || s_card_anim_dir != 0) {
             return;
         }

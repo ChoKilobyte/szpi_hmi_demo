@@ -482,11 +482,6 @@ void auto_als_notify_manual(int brightness)
     }
 }
 
-void auto_als_notify_settled(void)
-{
-    auto_als_notify_pwm_busy(false);
-}
-
 void auto_als_notify_pwm_busy(bool busy)
 {
     if (busy) {

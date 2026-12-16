@@ -67,11 +67,6 @@ void ui_alert_init(void)
     lv_obj_add_flag(s_alert, LV_OBJ_FLAG_HIDDEN);
 }
 
-void ui_alert_show(void)
-{
-    ui_alert_show_reason(NULL);
-}
-
 void ui_alert_show_reason(const char *reason)
 {
     if (s_alert == NULL) return;

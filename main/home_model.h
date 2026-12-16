@@ -88,7 +88,6 @@ void home_model_init(void);
 
 /* 锁内整体复制，返回 generation；out 不允许为 NULL。 */
 uint32_t home_model_copy(home_snapshot_t *out);
-uint32_t home_model_generation(void);
 
 /* 服务健康（Wi-Fi/MQTT/butler/bridge 完全解耦）。 */
 void home_model_set_wifi(bool online);
@@ -108,9 +107,6 @@ void home_model_device_command_done(int slot);
 void home_model_device_command_error(int slot);
 void home_model_device_command_timeout(int slot);
 void home_model_device_command_unknown(void);
-
-/* LVGL 侧只读辅助：取某行用于点击的完整 name/generation。 */
-bool home_model_device_peek(int slot, home_device_t *out);
 
 #ifdef __cplusplus
 }

@@ -1,8 +1,8 @@
 /*
  * [Input] 320x240 RGB565 帧缓冲、绘制参数、.p4i 资源（P4I1/P4I2）。
- * [Output] 纯软件绘制原语、5x7 字模、整块拷贝、最近邻缩放、.p4i 贴图。
+ * [Output] 纯软件绘制原语、最近邻缩放、.p4i 贴图。
  * [Pos] HachimoDock（ESP32-P4）渲染内核的 ESP32-S3 软件移植层。
- *       原 PPA 缩放改为 s3_hd_blit_scaled()，硬件 JPEG 背景改为 .p4i，
+ *       原 PPA 缩放改为软件最近邻采样，硬件 JPEG 背景改为 .p4i，
  *       不含 H.264 / MIPI-DSI / esp_codec_dev，也不引用 LVGL。
  * [Sync] 上游 pet_p4_renderer.c 的绘制原语若变化，同步本文件与自检。
  */
@@ -250,32 +250,6 @@ void s3_hd_fill_round_rect(s3_hd_canvas_t *c, int x, int y, int w, int h, int ra
     s3_hd_fill_ellipse(c, x + w - radius - 1, y + h - radius - 1, radius, radius, color);
 }
 
-void s3_hd_draw_line(s3_hd_canvas_t *c, int x0, int y0, int x1, int y1, uint16_t color)
-{
-    int dx = abs(x1 - x0);
-    int sx = x0 < x1 ? 1 : -1;
-    int dy = -abs(y1 - y0);
-    int sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy;
-    for (;;) {
-        s3_hd_put_px(c, x0, y0, color);
-        if (x0 == x1 && y0 == y1) {
-            break;
-        }
-        int e2 = 2 * err;
-        if (e2 >= dy) {
-            err += dy;
-            x0 += sx;
-        }
-        if (e2 <= dx) {
-            err += dx;
-            y0 += sy;
-        }
-    }
-}
-
-/* --------------------------------- 半透明 -------------------------------- */
-
 void s3_hd_blend_rect(s3_hd_canvas_t *c, int x, int y, int w, int h,
                       uint8_t r, uint8_t g, uint8_t b, uint8_t alpha)
 {
@@ -362,199 +336,7 @@ void s3_hd_blend_round_rect(s3_hd_canvas_t *c, int x, int y, int w, int h, int r
     }
 }
 
-/* --------------------------------- 5x7 字模 ------------------------------ */
-
-/* 96 个 ASCII 字形（32..127），每字形 5 列、每列 7 位，移植自上游 font5x7()。 */
-static const uint8_t *font5x7(char ch)
-{
-    static const uint8_t glyphs[96][5] = {
-        {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5f,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},{0x14,0x7f,0x14,0x7f,0x14},
-        {0x24,0x2a,0x7f,0x2a,0x12},{0x23,0x13,0x08,0x64,0x62},{0x36,0x49,0x55,0x22,0x50},{0x00,0x05,0x03,0x00,0x00},
-        {0x00,0x1c,0x22,0x41,0x00},{0x00,0x41,0x22,0x1c,0x00},{0x14,0x08,0x3e,0x08,0x14},{0x08,0x08,0x3e,0x08,0x08},
-        {0x00,0x50,0x30,0x00,0x00},{0x08,0x08,0x08,0x08,0x08},{0x00,0x60,0x60,0x00,0x00},{0x20,0x10,0x08,0x04,0x02},
-        {0x3e,0x51,0x49,0x45,0x3e},{0x00,0x42,0x7f,0x40,0x00},{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4b,0x31},
-        {0x18,0x14,0x12,0x7f,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3c,0x4a,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
-        {0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1e},{0x00,0x36,0x36,0x00,0x00},{0x00,0x56,0x36,0x00,0x00},
-        {0x08,0x14,0x22,0x41,0x00},{0x14,0x14,0x14,0x14,0x14},{0x00,0x41,0x22,0x14,0x08},{0x02,0x01,0x51,0x09,0x06},
-        {0x32,0x49,0x79,0x41,0x3e},{0x7e,0x11,0x11,0x11,0x7e},{0x7f,0x49,0x49,0x49,0x36},{0x3e,0x41,0x41,0x41,0x22},
-        {0x7f,0x41,0x41,0x22,0x1c},{0x7f,0x49,0x49,0x49,0x41},{0x7f,0x09,0x09,0x09,0x01},{0x3e,0x41,0x49,0x49,0x7a},
-        {0x7f,0x08,0x08,0x08,0x7f},{0x00,0x41,0x7f,0x41,0x00},{0x20,0x40,0x41,0x3f,0x01},{0x7f,0x08,0x14,0x22,0x41},
-        {0x7f,0x40,0x40,0x40,0x40},{0x7f,0x02,0x0c,0x02,0x7f},{0x7f,0x04,0x08,0x10,0x7f},{0x3e,0x41,0x41,0x41,0x3e},
-        {0x7f,0x09,0x09,0x09,0x06},{0x3e,0x41,0x51,0x21,0x5e},{0x7f,0x09,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},
-        {0x01,0x01,0x7f,0x01,0x01},{0x3f,0x40,0x40,0x40,0x3f},{0x1f,0x20,0x40,0x20,0x1f},{0x3f,0x40,0x38,0x40,0x3f},
-        {0x63,0x14,0x08,0x14,0x63},{0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43},{0x00,0x7f,0x41,0x41,0x00},
-        {0x02,0x04,0x08,0x10,0x20},{0x00,0x41,0x41,0x7f,0x00},{0x04,0x02,0x01,0x02,0x04},{0x40,0x40,0x40,0x40,0x40},
-        {0x00,0x01,0x02,0x04,0x00},{0x20,0x54,0x54,0x54,0x78},{0x7f,0x48,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x20},
-        {0x38,0x44,0x44,0x48,0x7f},{0x38,0x54,0x54,0x54,0x18},{0x08,0x7e,0x09,0x01,0x02},{0x0c,0x52,0x52,0x52,0x3e},
-        {0x7f,0x08,0x04,0x04,0x78},{0x00,0x44,0x7d,0x40,0x00},{0x20,0x40,0x44,0x3d,0x00},{0x7f,0x10,0x28,0x44,0x00},
-        {0x00,0x41,0x7f,0x40,0x00},{0x7c,0x04,0x18,0x04,0x78},{0x7c,0x08,0x04,0x04,0x78},{0x38,0x44,0x44,0x44,0x38},
-        {0x7c,0x14,0x14,0x14,0x08},{0x08,0x14,0x14,0x18,0x7c},{0x7c,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x20},
-        {0x04,0x3f,0x44,0x40,0x20},{0x3c,0x40,0x40,0x20,0x7c},{0x1c,0x20,0x40,0x20,0x1c},{0x3c,0x40,0x30,0x40,0x3c},
-        {0x44,0x28,0x10,0x28,0x44},{0x0c,0x50,0x50,0x50,0x3c},{0x44,0x64,0x54,0x4c,0x44},{0x00,0x08,0x36,0x41,0x00},
-        {0x00,0x00,0x7f,0x00,0x00},{0x00,0x41,0x36,0x08,0x00},{0x08,0x04,0x08,0x10,0x08},{0x00,0x00,0x00,0x00,0x00}
-    };
-    unsigned char c = (unsigned char)ch;
-    if (c < 32 || c > 127) {
-        c = '?';
-    }
-    return glyphs[c - 32];
-}
-
-/* 与上游 utf8_next() 一致：非法序列按 '?' 前进 1 字节。 */
-static uint32_t utf8_next(const char **cursor)
-{
-    const unsigned char *s = (const unsigned char *)*cursor;
-    uint32_t cp;
-    if (!s || !s[0]) {
-        return 0;
-    }
-    if (s[0] < 0x80) {
-        cp = s[0];
-        *cursor += 1;
-    } else if ((s[0] & 0xE0) == 0xC0 && s[1]) {
-        cp = ((uint32_t)(s[0] & 0x1F) << 6) | (uint32_t)(s[1] & 0x3F);
-        *cursor += 2;
-    } else if ((s[0] & 0xF0) == 0xE0 && s[1] && s[2]) {
-        cp = ((uint32_t)(s[0] & 0x0F) << 12) | ((uint32_t)(s[1] & 0x3F) << 6) |
-             (uint32_t)(s[2] & 0x3F);
-        *cursor += 3;
-    } else if ((s[0] & 0xF8) == 0xF0 && s[1] && s[2] && s[3]) {
-        cp = ((uint32_t)(s[0] & 0x07) << 18) | ((uint32_t)(s[1] & 0x3F) << 12) |
-             ((uint32_t)(s[2] & 0x3F) << 6) | (uint32_t)(s[3] & 0x3F);
-        *cursor += 4;
-    } else {
-        cp = '?';
-        *cursor += 1;
-    }
-    return cp;
-}
-
-void s3_hd_draw_glyph5x7(s3_hd_canvas_t *c, int x, int y, char ch, uint16_t color, int scale)
-{
-    if (!c || scale < 1) {
-        return;
-    }
-    const uint8_t *glyph = font5x7(ch);
-    for (int col = 0; col < 5; col++) {
-        uint8_t bits = glyph[col];
-        for (int row = 0; row < 7; row++) {
-            if ((bits >> row) & 1) {
-                s3_hd_fill_rect(c, x + col * scale, y + row * scale, scale, scale, color);
-            }
-        }
-    }
-}
-
-int s3_hd_text_width_5x7(const char *text, int scale)
-{
-    if (!text || !*text) {
-        return 0;
-    }
-    if (scale < 1) {
-        scale = 1;
-    }
-    int count = 0;
-    const char *cursor = text;
-    while (*cursor) {
-        utf8_next(&cursor);
-        count++;
-    }
-    return count ? (count * 6 - 1) * scale : 0;
-}
-
-int s3_hd_draw_text_5x7(s3_hd_canvas_t *c, const char *text, int x, int y,
-                        uint16_t color, int scale)
-{
-    if (!c || !text || !*text) {
-        return 0;
-    }
-    if (scale < 1) {
-        scale = 1;
-    }
-    int cursor_x = x;
-    const char *cursor = text;
-    while (*cursor) {
-        uint32_t cp = utf8_next(&cursor);
-        s3_hd_draw_glyph5x7(c, cursor_x, y, cp >= 32 && cp < 128 ? (char)cp : '?', color, scale);
-        cursor_x += 6 * scale;
-    }
-    return cursor_x - x - scale; /* 不含末尾 1 字符间距 */
-}
-
-const char *s3_hd_draw_text_line_vcenter(s3_hd_canvas_t *c, const char *text,
-                                         int x, int box_y, int box_h, int max_px,
-                                         uint16_t color, int scale, bool ellipsis)
-{
-    if (!c || !text) {
-        return text;
-    }
-    if (scale < 1) {
-        scale = 1;
-    }
-    const int advance = 6 * scale;
-    const int glyph_w = 5 * scale;
-    const int text_y = box_y + (box_h - 7 * scale) / 2;
-    const char *cursor = text;
-    int drawn = 0;
-    bool truncated = false;
-
-    /* 省略号宽度（"..." 三个点的墨迹宽）。启用 ellipsis 时必须预留，
-     * 否则截断判断先于省略号判断成立，"..." 永远画不出来（P0 审计 M1）。 */
-    const int dots_w = 3 * advance - scale;
-    const int limit = (ellipsis && max_px > dots_w) ? max_px - dots_w : max_px;
-
-    while (*cursor) {
-        const char *next = cursor;
-        uint32_t cp = utf8_next(&next);
-        if (limit > 0 && drawn + glyph_w > limit) {
-            truncated = true;
-            break;
-        }
-        s3_hd_draw_glyph5x7(c, x + drawn, text_y,
-                            (cp >= 32 && cp < 128) ? (char)cp : '?', color, scale);
-        drawn += advance;
-        cursor = next;
-    }
-
-    if (truncated && ellipsis && (max_px <= 0 || drawn + dots_w <= max_px)) {
-        for (int i = 0; i < 3; i++) {
-            s3_hd_draw_glyph5x7(c, x + drawn + i * advance, text_y, '.', color, scale);
-        }
-    }
-    /* 注意：若 limit 小于一个字符宽，本函数不前进（返回原 text 指针），
-     * 调用方必须检测无进展，避免死循环。 */
-    return cursor;
-}
-
-/* ------------------------------- 拷贝与缩放 ------------------------------ */
-
-void s3_hd_blit(uint16_t *dst, int dst_w, int dst_h,
-                const uint16_t *src, int src_w, int src_h,
-                int dx, int dy)
-{
-    if (!dst || !src || dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0) {
-        return;
-    }
-    long long x0 = dx;
-    long long y0 = dy;
-    long long x1 = (long long)dx + src_w;
-    long long y1 = (long long)dy + src_h;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > dst_w) x1 = dst_w;
-    if (y1 > dst_h) y1 = dst_h;
-    if (x0 >= x1 || y0 >= y1) {
-        return;
-    }
-    int sx = (int)(x0 - dx);
-    int sy = (int)(y0 - dy);
-    size_t count = (size_t)(x1 - x0) * sizeof(uint16_t);
-    for (int row = 0; row < (int)(y1 - y0); row++) {
-        memcpy(dst + (size_t)(y0 + row) * (size_t)dst_w + (size_t)x0,
-               src + (size_t)(sy + row) * (size_t)src_w + (size_t)sx,
-               count);
-    }
-}
+/* ------------------------------- 缩放采样 ------------------------------ */
 
 /* 16.16 定点采样，取像素中心：sx = (x + 0.5) * src_w / dw。 */
 static int64_t scale_step(int src, int dst)
@@ -566,50 +348,6 @@ static int64_t scale_step(int src, int dst)
 static int64_t scale_origin(int offset, int src, int dst, int64_t step)
 {
     return ((int64_t)offset * src << 16) / dst + step / 2;
-}
-
-void s3_hd_blit_scaled(uint16_t *dst, int dst_w, int dst_h,
-                       const uint16_t *src, int src_w, int src_h,
-                       int dx, int dy, int dw, int dh)
-{
-    if (!dst || !src || dst_w <= 0 || dst_h <= 0 ||
-        src_w <= 0 || src_h <= 0 || dw <= 0 || dh <= 0) {
-        return;
-    }
-    long long x0 = dx;
-    long long y0 = dy;
-    long long x1 = (long long)dx + dw;
-    long long y1 = (long long)dy + dh;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > dst_w) x1 = dst_w;
-    if (y1 > dst_h) y1 = dst_h;
-    if (x0 >= x1 || y0 >= y1) {
-        return;
-    }
-
-    const int64_t step_x = scale_step(src_w, dw);
-    const int64_t step_y = scale_step(src_h, dh);
-    int64_t sy_fixed = scale_origin((int)(y0 - dy), src_h, dh, step_y);
-
-    for (int y = (int)y0; y < (int)y1; y++) {
-        int sy = (int)(sy_fixed >> 16);
-        if (sy >= src_h) {
-            sy = src_h - 1;
-        }
-        const uint16_t *src_row = src + (size_t)sy * (size_t)src_w;
-        uint16_t *dst_row = dst + (size_t)y * (size_t)dst_w;
-        int64_t sx_fixed = scale_origin((int)(x0 - dx), src_w, dw, step_x);
-        for (int x = (int)x0; x < (int)x1; x++) {
-            int sx = (int)(sx_fixed >> 16);
-            if (sx >= src_w) {
-                sx = src_w - 1;
-            }
-            dst_row[x] = src_row[sx];
-            sx_fixed += step_x;
-        }
-        sy_fixed += step_y;
-    }
 }
 
 /* --------------------------------- .p4i ---------------------------------- */

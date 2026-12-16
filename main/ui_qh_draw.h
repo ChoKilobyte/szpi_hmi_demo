@@ -56,8 +56,7 @@ extern "C" {
 #define QH_INK_G      39
 #define QH_INK_B      51
 
-/* 基础：背景、线、圆弧、圆角描边、点。坐标均为屏幕/画布坐标。 */
-void qh_fill_bg(s3_hd_canvas_t *c);
+/* 基础：线、圆弧、圆角描边、点。坐标均为屏幕/画布坐标。 */
 void qh_line(s3_hd_canvas_t *c, int x0, int y0, int x1, int y1,
              uint16_t color, uint8_t alpha);
 void qh_arc(s3_hd_canvas_t *c, int cx, int cy, int r, int start_deg, int end_deg,
@@ -111,8 +110,6 @@ void qh_icon_tune(s3_hd_canvas_t *c, int x, int y, int size, uint16_t color, uin
 void qh_icon_lamp(s3_hd_canvas_t *c, int x, int y, int size, uint16_t color, uint8_t alpha);
 void qh_icon_device(s3_hd_canvas_t *c, int x, int y, int size, const char *type,
                     uint16_t color, uint8_t alpha);
-void qh_icon_chevron(s3_hd_canvas_t *c, int x, int y, int size, bool left,
-                     uint16_t color, uint8_t alpha);
 void qh_icon_transport(s3_hd_canvas_t *c, int cx, int cy, int kind, bool playing,
                        uint16_t color, uint8_t alpha);
 

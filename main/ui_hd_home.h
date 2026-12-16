@@ -25,8 +25,7 @@
 extern "C" {
 #endif
 
-/* 建屏（在 ui_pages_create 之后调用，覆盖在用页容器之上）。
- * 成功返回 true；失败时调用方应保持旧首页可见。 */
+/* 建屏：青花瓷四页唯一像素入口。成功返回 true；失败时上报错误，不再回退旧 LVGL 三页。 */
 bool ui_hd_home_create(lv_obj_t *parent);
 
 /* 现有 ui_intent 总线的状态出口（全部可在 LVGL 任务内调用）。 */

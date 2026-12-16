@@ -58,15 +58,6 @@ uint32_t home_model_copy(home_snapshot_t *out)
     return gen;
 }
 
-uint32_t home_model_generation(void)
-{
-    if (s_lock == NULL) return 0;
-    if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return 0;
-    uint32_t gen = s_model.generation;
-    xSemaphoreGive(s_lock);
-    return gen;
-}
-
 static uint32_t commit_locked(void)
 {
     s_model.generation++;
@@ -305,15 +296,4 @@ void home_model_device_command_unknown(void)
     if (changed) gen = commit_locked();
     xSemaphoreGive(s_lock);
     if (gen != 0) notify_after_unlock(gen);
-}
-
-bool home_model_device_peek(int slot, home_device_t *out)
-{
-    if (s_lock == NULL || out == NULL || slot < 0 || slot >= HOME_DEVICE_SLOTS) {
-        return false;
-    }
-    if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) return false;
-    *out = s_model.devices[slot];
-    xSemaphoreGive(s_lock);
-    return out->present;
 }
