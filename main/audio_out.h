@@ -26,6 +26,8 @@ esp_err_t audio_out_init(void);
 
 /* AirPlay 会话是否占用着输出 */
 bool audio_out_airplay_active(void);
+/* AirPlay 停写是否仍未确认（pending 重试中）：此时不得重新 begin 激活 44.1kHz */
+bool audio_out_airplay_stop_pending(void);
 
 /* 会话边界（由 AirPlay 组件的会话任务调用）：切采样率 + 关/开录音口 + 功放 */
 esp_err_t audio_out_airplay_begin(void);
@@ -40,6 +42,26 @@ void audio_out_set_alert_override(bool enabled);
 
 /* 提示音写入（AirPlay 活跃时返回 ESP_ERR_INVALID_STATE，调用方应放弃本次提示音） */
 esp_err_t audio_out_write_tone(const void *buf, size_t len, size_t *written, uint32_t timeout_ms);
+
+/*---------------- 语音 VOICE 所有者（《架构_语音AI链路》§6） ----------------*/
+/* 语音会话取得输出：要求 AirPlay 已停写且无告警，配置本机 16kHz、关 PA/麦克风。 */
+esp_err_t audio_out_voice_acquire(void);
+/* 语音是否仍持有输出（用于提示音任务/PA 保护）。 */
+bool audio_out_voice_active(void);
+/* 语音 TTS 是否正在占用输出（提示音必须让路）。 */
+bool audio_out_voice_tts_active(void);
+/* 开/关 16kHz 四通道录音口（仅 VOICE 持有期间）。 */
+esp_err_t audio_out_voice_mic_enable(bool enable);
+/* 按实际 TTS PCM 格式配置 ES8311 + I2S TX，并开 PA（仅 VOICE 持有期间）。 */
+esp_err_t audio_out_voice_prepare_play(uint32_t sample_rate, uint32_t bits,
+                                       uint8_t channels);
+/* 有界写入立体声 PCM（仅 VOICE 持有且无 AirPlay/告警）。 */
+esp_err_t audio_out_voice_write(const void *buf, size_t len, size_t *written,
+                                uint32_t timeout_ms);
+/* 释放 VOICE：恢复本机 16kHz 并关 PA；AirPlay 恢复由调用方按会话存在性决定。 */
+void audio_out_voice_release(void);
+/* 告警/熄屏等紧急中止：立即撤销 VOICE 并关麦，不覆盖告警 PA 状态。 */
+void audio_out_voice_abort(void);
 
 /* 自检：按会话开始的真实顺序跑一遍「关麦 → 44.1k → 16k → 开麦」并打印每步结果，
  * 用于确认 ES8311/I2S 在 44.1kHz 下能正常重配（Kconfig HMI_AUDIO_SELFTEST）。 */

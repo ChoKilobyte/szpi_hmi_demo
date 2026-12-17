@@ -16,6 +16,7 @@
 
 #include "home_model.h"
 #include "ui_intent.h"
+#include "voice_ai.h"
 #include "wifi_net.h"
 
 static const char *TAG = "mijia";
@@ -26,6 +27,7 @@ static const char *TAG = "mijia";
 #define TOPIC_RESPONSE  "home/response/mijia"
 #define TOPIC_ALERT     "home/alert"
 #define TOPIC_ESP32     "home/status/esp32"
+#define TOPIC_REPLY     "home/agent/reply"
 
 #define MIJIA_PAYLOAD_MAX       (16 * 1024)
 #define MIJIA_COMMAND_TIMEOUT_MS (35 * 1000)
@@ -430,6 +432,43 @@ static void handle_alert(const char *data, int len)
     cJSON_Delete(root);
 }
 
+static void handle_reply(const char *data, int len)
+{
+    cJSON *root = parse_mijia_object(data, len, "reply");
+    if (root == NULL) return;
+    const cJSON *j_user = cJSON_GetObjectItemCaseSensitive(root, "user");
+    const cJSON *j_text = cJSON_GetObjectItemCaseSensitive(root, "text");
+    const cJSON *j_url = cJSON_GetObjectItemCaseSensitive(root, "tts_url");
+    /* 字段类型严格：出现则必须为字符串；未知字段忽略（兼容主动建议的 type 等）。 */
+    if ((j_user != NULL && (!cJSON_IsString(j_user) || j_user->valuestring == NULL)) ||
+        (j_text != NULL && (!cJSON_IsString(j_text) || j_text->valuestring == NULL)) ||
+        (j_url != NULL && (!cJSON_IsString(j_url) || j_url->valuestring == NULL))) {
+        ESP_LOGW(TAG, "reply 字段类型错误，丢弃整条");
+        cJSON_Delete(root);
+        return;
+    }
+    const char *user = j_user ? j_user->valuestring : "";
+    const char *text = j_text ? j_text->valuestring : "";
+    const char *url = j_url ? j_url->valuestring : "";
+    if (j_url && url[0] == '\0') {
+        if (text[0] == '\0') {
+            ESP_LOGW(TAG, "reply tts_url 为空且无 text，丢弃");
+            cJSON_Delete(root);
+            return;
+        }
+        ESP_LOGW(TAG, "reply tts_url 为空，按文本降级");
+        url = "";
+    }
+    if (text[0] == '\0' && url[0] == '\0') {
+        ESP_LOGW(TAG, "reply 既无 text 也无合法 tts_url，丢弃");
+        cJSON_Delete(root);
+        return;
+    }
+    /* 只做有界复制并投语音事件队列；HTTP/LVGL/I2S 均不在 MQTT 回调里执行。 */
+    voice_ai_on_reply(user, text, url);
+    cJSON_Delete(root);
+}
+
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
                                int32_t event_id, void *event_data)
 {
@@ -445,13 +484,16 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         esp_mqtt_client_subscribe(s_client, TOPIC_STATUS, 1);
         esp_mqtt_client_subscribe(s_client, TOPIC_RESPONSE, 1);
         esp_mqtt_client_subscribe(s_client, TOPIC_ALERT, 2);
+        esp_mqtt_client_subscribe(s_client, TOPIC_REPLY, 1);
+        intent_post(INTENT_MQTT_STATE, 1);
         s_last_bridge = HOME_SERVICE_UNKNOWN;
-        ESP_LOGI(TAG, "MQTT 已连接：重订阅 sensor/status/response/alert");
+        ESP_LOGI(TAG, "MQTT 已连接：重订阅 sensor/status/response/alert/reply");
         break;
     case MQTT_EVENT_DISCONNECTED:
         s_connected = false;
         home_model_set_mqtt(false);
         clear_pending(true);
+        intent_post(INTENT_MQTT_STATE, 0);
         if (s_last_bridge != HOME_SERVICE_OFFLINE) {
             ui_post_evt(UI_EVT_TOAST, 0, "米家控制离线");
         }
@@ -478,6 +520,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
             handle_response(evt->data, evt->data_len);
         } else if (topic_eq(evt, TOPIC_ALERT)) {
             handle_alert(evt->data, evt->data_len);
+        } else if (topic_eq(evt, TOPIC_REPLY)) {
+            handle_reply(evt->data, evt->data_len);
         }
         break;
     }
@@ -609,6 +653,11 @@ void mijia_service_on_net(bool online)
     if (!s_started || s_cmd_q == NULL) return;
     svc_cmd_t cmd = online ? SVC_NET_UP : SVC_NET_DOWN;
     xQueueSend(s_cmd_q, &cmd, 0);
+}
+
+bool mijia_service_is_connected(void)
+{
+    return s_started && s_connected;
 }
 
 mijia_req_result_t mijia_request_power(int slot, bool desired, uint32_t generation)

@@ -8,6 +8,7 @@ idf_component_register(SRCS "wifi_net.c" "main.c" "esp32_s3_szp.c" "font_alipuhu
                             "ui_pet_frames.c"
                             "home_model.c" "butler_service.c" "mijia_service.c"
                             "als_camera.c" "als_algorithm.c" "auto_als.c"
+                            "voice_ai.c"
                     INCLUDE_DIRS "."
                     # 仅告警页的 80px 动态鱼仍由 LVGL 渲染，其余鱼 GIF 已随旧三页删除。
                     EMBED_FILES "assets/fish/alert_80.gif")

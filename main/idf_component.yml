@@ -14,6 +14,9 @@ dependencies:
   espressif/esp_video: "2.6.0"
   espressif/esp_cam_sensor: "2.7.0"
   espressif/esp_sccb_intf: "~1.1.0"
+  ## 语音 AI 链路（《架构_语音AI链路》DSH-11）：显式声明直接依赖并锁定与 AirPlay 相容版本。
+  ## 使用 Opus encoder（上传）与 WAV simple decoder（TTS 播放）。
+  espressif/esp_audio_codec: "2.6.2"
   ## Required IDF version
   idf:
     version: ">=5.3"

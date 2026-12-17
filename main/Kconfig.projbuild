@@ -123,6 +123,53 @@ menu "家居智能管家 · 网络配置"
             default ""
     endmenu
 
+    menu "语音 AI 链路（架构_语音AI链路）"
+        config HMI_VOICE_ENABLED
+            bool "启用端到端语音 AI 链路"
+            default y
+            help
+                启用 BOOT/触摸 PTT → 四麦采集 → Opus/WebSocket 上传 →
+                MQTT reply → HTTP 下载 WAV → I2S 播放。HMI_CHOBIST_HOST
+                为空时仍自动禁用，不影响本地 UI/AirPlay。
+
+        config HMI_VOICE_WS_PORT
+            int "butler WebSocket 音频端口"
+            range 1 65535
+            default 8888
+            help
+                smart_butler WS /ws 监听端口（默认 8888）。路径固定 /ws，
+                host 复用 HMI_CHOBIST_HOST。
+
+        config HMI_VOICE_MIC_SLOT
+            int "录音选中的 ES7210 raw 通道（0..3）"
+            range 0 3
+            default 0
+            help
+                首版固定选择一个 raw 通道（不做四路求和）。需真机逐麦审计后
+                按物理麦克风对应关系填入；串口每会话汇总四路 RMS/峰值/DC/削波。
+
+        config HMI_VOICE_VAD_ENABLE
+            bool "启用本地 VAD 端点检测"
+            default y
+            help
+                开启后 800ms 静音 hangover 自动结束；关闭时退化为再次 PTT
+                或 5s 上限结束（仍不允许无限录音）。
+
+        config HMI_VOICE_VAD_MIN_LEVEL
+            int "VAD 最小 RMS 门限"
+            range 50 3000
+            default 350
+            help
+                噪声底之上再取的门限下限，避免瞬时尖峰误触发。
+
+        config HMI_VOICE_VAD_MAX_LEVEL
+            int "VAD 最大 RMS 门限"
+            range 500 8000
+            default 3000
+            help
+                噪声底很高时门限封顶，防止完全无法起录。
+    endmenu
+
     menu "摄像头环境光自动亮度"
         config HMI_AUTO_ALS_ENABLED
             bool "启用摄像头环境光自动亮度"

@@ -250,6 +250,8 @@ static void copy_str(char *dst, size_t cap, const char *src)
     size_t n = strlen(src);
     if (n >= cap) {
         n = cap - 1;
+        /* UTF-8 安全截断：不留下半个多字节字符。 */
+        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) n--;
     }
     memcpy(dst, src, n);
     dst[n] = '\0';
@@ -1487,15 +1489,21 @@ static void quick_volume_changed(int value, bool force)
 
 /* ------------------------------- 交互动作 ------------------------------- */
 
-static void set_bubble(const char *text)
+static void set_bubble_ms(const char *text, uint32_t hold_ms)
 {
     if (text == NULL) {
         return;
     }
     copy_str(s_bubble, sizeof(s_bubble), text);
     s_bubble_on = true;
-    s_bubble_until = lv_tick_get() + 1300;
+    if (hold_ms < 300) hold_ms = 300;
+    s_bubble_until = lv_tick_get() + hold_ms;
     redraw_region(PET_DIRTY_X, PET_DIRTY_Y, PET_DIRTY_W, PET_DIRTY_H);
+}
+
+static void set_bubble(const char *text)
+{
+    set_bubble_ms(text, 1300);
 }
 
 static void set_card_now(int idx)
@@ -2362,6 +2370,14 @@ void ui_hd_home_set_subtitle(const char *text)
         return;
     }
     set_bubble(text);
+}
+
+void ui_hd_home_set_subtitle_ms(const char *text, uint32_t hold_ms)
+{
+    if (!s_ready || text == NULL || !*text) {
+        return;
+    }
+    set_bubble_ms(text, hold_ms);
 }
 
 void ui_hd_home_set_display_off(bool off)

@@ -30,6 +30,7 @@
 #include "home_model.h"
 #include "butler_service.h"
 #include "mijia_service.h"
+#include "voice_ai.h"
 
 /* P0 渲染内核自检（仅编译期，不产生运行代码）：
  * 320x240 RGB565 帧缓冲 = 153600 字节，放 PSRAM。 */
@@ -87,14 +88,7 @@ static void als_notify_screen_state(void)
     auto_als_notify_screen(s_screen_off, false, s_state == UI_STATE_ALERT);
 }
 
-/*---------------- 流程定时器（超时把意图投回总线，状态机全在路由器一处） ----------------*/
-static esp_timer_handle_t s_listen_timer;   // 聆听 5s
-static esp_timer_handle_t s_think_timer;    // 思考 1.5s
-static esp_timer_handle_t s_speak_timer;    // 播报 1.6s（合成旋律时长）
-
-static void timer_cb_listen(void *arg) { (void)arg; intent_post(INTENT_T_LISTEN_END, 0); }
-static void timer_cb_think(void *arg)  { (void)arg; intent_post(INTENT_T_THINK_END, 0); }
-static void timer_cb_speak(void *arg)  { (void)arg; intent_post(INTENT_T_SPEAK_END, 0); }
+/*---------------- 流程定时器（仅自动亮度斜坡；语音超时由 voice_ai 会话任务负责） ----------------*/
 
 /* 只投事件：真正的 LEDC 写入仍在 mainTask（文档 §10.3）。 */
 static void timer_cb_ramp(void *arg)
@@ -105,68 +99,10 @@ static void timer_cb_ramp(void *arg)
 
 static void timers_init(void)
 {
-    const esp_timer_create_args_t a1 = { .callback = timer_cb_listen, .name = "listen" };
-    const esp_timer_create_args_t a2 = { .callback = timer_cb_think,  .name = "think" };
-    const esp_timer_create_args_t a3 = { .callback = timer_cb_speak,  .name = "speak" };
     const esp_timer_create_args_t a4 = { .callback = timer_cb_ramp,   .name = "blramp" };
-    ESP_ERROR_CHECK(esp_timer_create(&a1, &s_listen_timer));
-    ESP_ERROR_CHECK(esp_timer_create(&a2, &s_think_timer));
-    ESP_ERROR_CHECK(esp_timer_create(&a3, &s_speak_timer));
     if (esp_timer_create(&a4, &s_ramp_timer) != ESP_OK) {
         s_ramp_timer = NULL;      /* 退化为一次写入，不因自动亮度拖垮整机 */
         ESP_LOGW(TAG, "背光斜坡定时器创建失败，自动亮度改用直接限幅写入");
-    }
-}
-
-static void arm(esp_timer_handle_t t, uint64_t ms)
-{
-    esp_timer_stop(t);
-    ESP_ERROR_CHECK(esp_timer_start_once(t, ms * 1000));
-}
-
-/*---------------- 真实麦克风 RMS（聆听音量条的数据源，§3.4） ----------------*/
-static TaskHandle_t s_mic_task = NULL;
-
-static void mic_rms_task(void *arg)
-{
-    (void)arg;
-    int16_t buf[512];   // 256 帧立体声 ≈ 16ms
-    uint8_t block = 0;
-    for (;;) {
-        /* 读失败（如 AirPlay 会话期间录音口被关闭）时退让，别空转烧 CPU */
-        if (bsp_get_feed_data(true, buf, sizeof(buf)) != ESP_OK) {
-            vTaskDelay(pdMS_TO_TICKS(20));
-            continue;
-        }
-        int64_t acc = 0;
-        for (int i = 0; i < 256; i++) {
-            int32_t v = buf[2 * i];     // 取左通道
-            acc += v * v;
-        }
-        int rms = (int)sqrt((double)(acc / 256));
-        int level = rms * 100 / 3000;   // 经验映射：说话声 → 0~100
-        if (level > 100) level = 100;
-        /* 每两个 16ms 读块投一次，RMS 刷新约 32ms（≤31fps）。 */
-        if ((block++ & 1) == 0) ui_post_evt(UI_EVT_RMS, level, NULL);
-    }
-}
-
-static void mic_rms_start(void)
-{
-    if (s_mic_task == NULL) {
-        /* 音频核：与 AirPlay 播放同核，避免读麦克风时打断 UI */
-        xTaskCreatePinnedToCore(mic_rms_task, "mic_rms", 4096, NULL, 5, &s_mic_task,
-                                HMI_AUDIO_CORE);
-        ESP_LOGI("tasks", "mic_rms: core=%d prio=5", HMI_AUDIO_CORE);
-    }
-}
-
-static void mic_rms_stop(void)
-{
-    if (s_mic_task) {
-        vTaskDelete(s_mic_task);   // 阻塞在 I2S 读里也没关系，驱动与任务无耦合
-        s_mic_task = NULL;
-        ui_post_evt(UI_EVT_RMS, 0, NULL);
     }
 }
 
@@ -382,24 +318,7 @@ static void airplay_init(void)
 
 /*---------------- 意图路由器（mainTask 内）：(当前状态, 意图) → 动作 ----------------*/
 
-static bool enter_listening(void)
-{
-    if (audio_out_airplay_active()) {
-        ui_post_evt(UI_EVT_TOAST, 0, "音乐播放中暂不支持语音");
-        return false;
-    }
-    if (s_state == UI_STATE_SPEAKING) {
-        tone_stop();                              // barge-in：停播报
-        esp_timer_stop(s_speak_timer);
-    }
-    s_state = UI_STATE_LISTENING;
-    ui_post_evt(UI_EVT_STATE, s_state, NULL);
-    ui_post_evt(UI_EVT_RIPPLE, 0, NULL);             // 绿色涟漪，不切页、不停音乐
-    tone_play(TONE_DING);                            // “叮”
-    mic_rms_start();                                 // 真实麦克风 RMS → 音量条
-    arm(s_listen_timer, 5000);                       // 5s 静默窗口
-    return true;
-}
+static uint32_t s_voice_ui_gen;
 
 static void alert_pause_airplay(void)
 {
@@ -414,7 +333,8 @@ static void alert_dismiss(void)
 {
     tone_stop();
     audio_out_set_alert_override(false);            // 恢复告警前的本机硬件音量
-    if (airplay_esp32_session_active()) {
+    voice_ai_alert_end();                           // 解除语音告警抢占状态
+    if (airplay_esp32_session_active() && !audio_out_airplay_active()) {
         esp_err_t err = audio_out_airplay_begin();  // 会话仍在：恢复 44.1kHz 输出
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "AirPlay 告警恢复失败：%s", esp_err_to_name(err));
@@ -571,44 +491,51 @@ static void intent_router(const intent_t *it)
     switch (it->type) {
     case INTENT_WAKE:
     case INTENT_PTT:
-        if (s_state == UI_STATE_IDLE || s_state == UI_STATE_SPEAKING) {
-            if (enter_listening()) ESP_LOGI(TAG, "-> LISTENING");
-        } else if (s_state == UI_STATE_LISTENING) {
-            intent_post(INTENT_T_LISTEN_END, 0);      // 再按一下 = 说完
+        voice_ai_ptt();
+        break;
+
+    case INTENT_VOICE_EVT: {
+        if (s_state == UI_STATE_ALERT) break;
+        if (it->generation < s_voice_ui_gen) {
+            ESP_LOGD(TAG, "丢弃旧代际语音事件 gen=%u < %u",
+                     (unsigned)it->generation, (unsigned)s_voice_ui_gen);
+            break;
+        }
+        s_voice_ui_gen = it->generation;
+        switch (it->payload) {
+        case VOICE_UI_STATE:
+            s_state = (ui_state_t)it->payload2;
+            ui_post_evt(UI_EVT_STATE, s_state, NULL);
+            ESP_LOGI(TAG, "voice UI state -> %d gen=%u", (int)s_state,
+                     (unsigned)it->generation);
+            break;
+        case VOICE_UI_SUBTITLE:
+            ui_post_evt2(UI_EVT_SUBTITLE, it->payload2, 0, it->text);
+            break;
+        case VOICE_UI_TOAST:
+            ui_post_evt(UI_EVT_TOAST, 0, it->text);
+            break;
+        case VOICE_UI_FAILED:
+            ui_post_evt(UI_EVT_VOICE_FAILED, 0, it->text);
+            break;
+        case VOICE_UI_RIPPLE:
+            ui_post_evt(UI_EVT_RIPPLE, 0, NULL);
+            break;
+        default:
+            break;
         }
         break;
+    }
 
-    case INTENT_T_LISTEN_END:
-        if (s_state != UI_STATE_LISTENING) break;
-        mic_rms_stop();
-        s_state = UI_STATE_THINKING;
-        ui_post_evt(UI_EVT_STATE, s_state, NULL);
-        arm(s_think_timer, 1500);
-        ESP_LOGI(TAG, "-> THINKING");
-        break;
-
-    case INTENT_T_THINK_END:
-        if (s_state != UI_STATE_THINKING) break;
-        s_state = UI_STATE_SPEAKING;
-        ui_post_evt(UI_EVT_STATE, s_state, NULL);
-        ui_post_evt(UI_EVT_SUBTITLE, 0, "空调已开");
-        ui_post_evt(UI_EVT_EMOTION, 0, "happy");
-        tone_play(TONE_TTS);                          // 合成旋律当 TTS
-        arm(s_speak_timer, 1600);
-        ESP_LOGI(TAG, "-> SPEAKING");
-        break;
-
-    case INTENT_T_SPEAK_END:
-        if (s_state != UI_STATE_SPEAKING) break;
-        s_state = UI_STATE_IDLE;
-        ui_post_evt(UI_EVT_STATE, s_state, NULL);
-        ESP_LOGI(TAG, "-> IDLE");
+    case INTENT_MQTT_STATE:
+        voice_ai_on_mqtt(it->payload != 0);
         break;
 
     case INTENT_FLIP_DOWN:
         freeze_auto_ramp();
         s_screen_off = true;
         s_flip_muted = true;
+        voice_ai_on_flip(true);
         tone_set_muted(true);
         tone_stop();
         pa_en(0);
@@ -630,6 +557,7 @@ static void intent_router(const intent_t *it)
         ui_post_evt(UI_EVT_DISPLAY_OFF, 0, NULL);
         tone_set_muted(false);
         if (audio_out_airplay_active()) pa_en(1);
+        voice_ai_on_flip(false);
         ui_post_evt(UI_EVT_TOAST, 0, "取消静音");
         auto_als_notify_output(s_brightness);
         als_notify_screen_state();
@@ -695,10 +623,7 @@ static void intent_router(const intent_t *it)
         s_flip_muted = false;
         bsp_display_brightness_set(s_brightness);
         ui_post_evt(UI_EVT_DISPLAY_OFF, 0, NULL);
-        mic_rms_stop();
-        esp_timer_stop(s_listen_timer);
-        esp_timer_stop(s_think_timer);
-        esp_timer_stop(s_speak_timer);
+        voice_ai_alert_begin();
         tone_stop();
         if (audio_out_airplay_active()) {
             alert_pause_airplay();                  // 保留锚点，恢复时自动追上实时位置
@@ -804,6 +729,7 @@ static void intent_router(const intent_t *it)
     /*---------------- 网络：Wi-Fi 状态与 SNTP 对时 ----------------*/
     case INTENT_NET_UP: {
         s_online = true;
+        voice_ai_on_net(true);
         wifi_net_status_t st;
         wifi_net_get_status(&st);
         char info[64];
@@ -819,6 +745,7 @@ static void intent_router(const intent_t *it)
 
     case INTENT_NET_DOWN:
         s_online = false;
+        voice_ai_on_net(false);
         ui_post_evt(UI_EVT_NET_STATE, 0, "");         // 离线态：点变灰、设置页显示"重连中"
         ui_post_evt(UI_EVT_TOAST, 0, "重连中");
         home_model_set_wifi(false);                    // MQTT/butler/bridge 健康位各自降级
@@ -1041,7 +968,11 @@ void app_main(void)
     /* 6. AirPlay 2 接收器（拿 BSP 的 I2S TX 句柄；服务等拿到 IP 后再起） */
     airplay_init();
 
-    /* 6b. 首页网络服务：Host 未配置时静默降级，不影响 UI/音频/AirPlay。
+    /* 6b. 语音 AI 链路任务（队列/MQTT reply 入口需早于网络服务启动） */
+    if (!voice_ai_start()) {
+        ESP_LOGW(TAG, "语音 AI 链路初始化失败，PTT 不可用");
+    }
+    /* 6c. 首页网络服务：Host 未配置时静默降级，不影响 UI/音频/AirPlay。
      * 两个任务只更新 home_model，绝不在绘制线程做 HTTP/MQTT。 */
     if (!mijia_service_start()) {
         ESP_LOGW(TAG, "米家 MQTT 未启动（检查 HMI_CHOBIST_HOST 配置）");

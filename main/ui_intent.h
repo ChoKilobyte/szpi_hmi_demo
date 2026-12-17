@@ -74,6 +74,9 @@ typedef enum {
     INTENT_AUTO_BRIGHTNESS_TARGET, // payload = 10..100：只能由 auto_als 投递
     INTENT_T_BACKLIGHT_RAMP,       // 内部定时器：mainTask 执行自动限速斜坡
     INTENT_AUTO_BRIGHTNESS_SET,    // payload = 0/1：快捷控制页自动亮度开关
+    /* 语音 AI 链路（《架构_语音AI链路》§8 / §10） */
+    INTENT_MQTT_STATE,             // payload = 0/1：MQTT 连接状态（mijia_service 投递）
+    INTENT_VOICE_EVT,              // payload = voice_ui_evt_t，payload2 = 参数，generation = 本地代际
 } intent_type_t;
 
 typedef struct {
@@ -122,6 +125,7 @@ typedef enum {
     UI_EVT_SUBTITLE,     // text = 一行短句（字幕开关默认关闭）
     UI_EVT_ACTIVITY,     // 唤醒/拿起等活动：退出屏保并重置 30s 计时
     UI_EVT_DISPLAY_OFF,  // arg1 = 1 熄屏 / 0 恢复：同步门控 GIF、脸部和频谱定时器
+    UI_EVT_VOICE_FAILED, // text = 语音失败原因：压暗宠物 + 短时原因 + Toast
 } ui_evt_type_t;
 
 typedef struct {
@@ -146,6 +150,10 @@ bool intent_post2_text(intent_type_t type, int payload, int payload2, const char
 
 /* 带两个整数负载的意图（进度：位置/时长） */
 bool intent_post2(intent_type_t type, int payload, int payload2);
+
+/* 语音链路事件：带本地代际（迟到事件由路由器丢弃） */
+bool intent_post_voice(int type, int payload, int payload2, uint32_t generation,
+                       const char *text);
 
 /* 设备命令：slot + desired + 快照 generation（只在 publish 接受后 pending） */
 bool intent_post_device_set(int slot, bool desired, uint32_t generation);

@@ -62,8 +62,8 @@ void tone_set_muted(bool muted)
 /* 播放一个音；loop=true 时循环直到收到停止/新命令 */
 static void tone_run(const tone_def_t *def)
 {
-    if (audio_out_airplay_active()) {
-        return;   /* AirPlay 会话中：提示音让路（不混音） */
+    if (audio_out_airplay_active() || audio_out_voice_tts_active()) {
+        return;   /* AirPlay/TTS 占用输出：提示音让路（不混音） */
     }
 
     int16_t *buf = heap_caps_malloc(TONE_CHUNK * 2 * sizeof(int16_t), MALLOC_CAP_DEFAULT);
@@ -122,19 +122,20 @@ static void tone_task(void *arg)
     for (;;) {
         if (xQueueReceive(s_tone_q, &cmd, portMAX_DELAY) != pdTRUE) continue;
         if (cmd < 0) {   // 停止；AirPlay 活跃时绝不能误关它的 PA
-            if (!audio_out_airplay_active()) pa_en(0);
+            if (!audio_out_airplay_active() && !audio_out_voice_tts_active()) pa_en(0);
             continue;
         }
         if (s_muted) continue;            // 翻转静音中：不出声
         if (cmd >= (int)(sizeof(s_tones) / sizeof(s_tones[0]))) continue;
-        if (audio_out_airplay_active()) continue;   // AirPlay 会话中：提示音整体丢弃
+        if (audio_out_airplay_active() || audio_out_voice_tts_active()) continue;
 
         pa_en(1);                          // 开功放
         tone_run(&s_tones[cmd]);
         /* 队列里没有后续命令才关功放，避免连续提示音之间 PA 抖动。
          * 注意：AirPlay 会话期间提示音会立刻返回（闪避），此时绝不能把 PA 关掉，
          * 否则会把正在播放的 AirPlay 一起静音。 */
-        if (!audio_out_airplay_active() && uxQueueMessagesWaiting(s_tone_q) == 0) {
+        if (!audio_out_airplay_active() && !audio_out_voice_tts_active() &&
+            uxQueueMessagesWaiting(s_tone_q) == 0) {
             pa_en(0);
         }
     }

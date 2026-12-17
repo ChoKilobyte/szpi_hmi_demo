@@ -1015,8 +1015,7 @@ CONFIG_HMI_ORIENT_OFFSET_DEG=90
 #
 # chobist / 米家桥（局域网服务）
 #
-# default:
-CONFIG_HMI_CHOBIST_HOST=""
+CONFIG_HMI_CHOBIST_HOST="192.168.10.7"
 # default:
 CONFIG_HMI_MQTT_PORT=1883
 # default:
@@ -1034,6 +1033,23 @@ CONFIG_HMI_MIJIA_DEVICE_2=""
 # default:
 CONFIG_HMI_MIJIA_DEVICE_3=""
 # end of chobist / 米家桥（局域网服务）
+
+#
+# 语音 AI 链路（架构_语音AI链路）
+#
+# default:
+CONFIG_HMI_VOICE_ENABLED=y
+# default:
+CONFIG_HMI_VOICE_WS_PORT=8888
+# default:
+CONFIG_HMI_VOICE_MIC_SLOT=0
+# default:
+CONFIG_HMI_VOICE_VAD_ENABLE=y
+# default:
+CONFIG_HMI_VOICE_VAD_MIN_LEVEL=350
+# default:
+CONFIG_HMI_VOICE_VAD_MAX_LEVEL=3000
+# end of 语音 AI 链路（架构_语音AI链路）
 
 #
 # 摄像头环境光自动亮度

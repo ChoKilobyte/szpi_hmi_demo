@@ -47,6 +47,8 @@ void ui_hd_home_set_failed(const char *reason, int duration_ms);
 void ui_hd_home_set_levels(int mic_rms, int output_rms);
 void ui_hd_home_set_emotion(const char *emotion);
 void ui_hd_home_set_subtitle(const char *text);
+/* 语音回复字幕：hold_ms 内保留（播放中可延长；文本-only 至少 4s）。 */
+void ui_hd_home_set_subtitle_ms(const char *text, uint32_t hold_ms);
 void ui_hd_home_set_display_off(bool off);
 
 /* 语音/按键导航映射到四张卡片（0=问候 1=音乐 2=快捷 3=米家）。 */

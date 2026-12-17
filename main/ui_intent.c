@@ -54,7 +54,38 @@ bool intent_post2_text(intent_type_t type, int payload, int payload2, const char
     if (s_intent_q == NULL) return false;
     intent_t it = { .type = type, .payload = payload, .payload2 = payload2,
                     .generation = 0, .text = {0} };
-    if (text) strncpy(it.text, text, sizeof(it.text) - 1);
+    if (text) {
+        size_t n = strlen(text);
+        if (n >= sizeof(it.text)) {
+            n = sizeof(it.text) - 1;
+            while (n > 0 && ((unsigned char)text[n] & 0xC0) == 0x80) n--;
+        }
+        memcpy(it.text, text, n);
+        it.text[n] = '\0';
+    }
+    return xQueueSend(s_intent_q, &it, 0) == pdTRUE;
+}
+
+bool intent_post_voice(int type, int payload, int payload2, uint32_t generation,
+                       const char *text)
+{
+    if (s_intent_q == NULL) return false;
+    intent_t it = {
+        .type = (intent_type_t)type,
+        .payload = payload,
+        .payload2 = payload2,
+        .generation = generation,
+        .text = {0},
+    };
+    if (text) {
+        size_t n = strlen(text);
+        if (n >= sizeof(it.text)) {
+            n = sizeof(it.text) - 1;
+            while (n > 0 && ((unsigned char)text[n] & 0xC0) == 0x80) n--;
+        }
+        memcpy(it.text, text, n);
+        it.text[n] = '\0';
+    }
     return xQueueSend(s_intent_q, &it, 0) == pdTRUE;
 }
 
@@ -102,7 +133,15 @@ bool ui_post_evt(ui_evt_type_t type, int arg1, const char *text)
 bool ui_post_evt2(ui_evt_type_t type, int arg1, int arg2, const char *text)
 {
     ui_evt_t e = { .type = type, .arg1 = arg1, .arg2 = arg2, .text = {0} };
-    if (text) strncpy(e.text, text, sizeof(e.text) - 1);
+    if (text) {
+        size_t n = strlen(text);
+        if (n >= sizeof(e.text)) {
+            n = sizeof(e.text) - 1;
+            while (n > 0 && ((unsigned char)text[n] & 0xC0) == 0x80) n--;
+        }
+        memcpy(e.text, text, n);
+        e.text[n] = '\0';
+    }
     if (type == UI_EVT_EMOTION) {
         return s_emotion_q && xQueueOverwrite(s_emotion_q, &e) == pdTRUE;
     }
@@ -187,7 +226,11 @@ static void ui_evt_dispatch(const ui_evt_t *e)
         ui_hd_home_set_emotion(e->text);
         break;
     case UI_EVT_SUBTITLE:
-        ui_hd_home_set_subtitle(e->text);
+        ui_hd_home_set_subtitle_ms(e->text, (uint32_t)(e->arg1 > 0 ? e->arg1 : 1300));
+        break;
+    case UI_EVT_VOICE_FAILED:
+        ui_hd_home_set_failed(e->text[0] ? e->text : "语音失败", 1600);
+        ui_toast_show(e->text[0] ? e->text : "语音失败");
         break;
     case UI_EVT_DISPLAY_OFF:
         ui_hd_home_set_display_off(e->arg1 != 0);

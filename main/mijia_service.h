@@ -41,6 +41,9 @@ void mijia_service_on_net(bool online);
 /* 仅 mainTask 调用。返回 OK 表示命令已发布且模型进入 pending。 */
 mijia_req_result_t mijia_request_power(int slot, bool desired, uint32_t generation);
 
+/* 当前 MQTT 是否已连接（语音 PTT 前置检查/诊断）。 */
+bool mijia_service_is_connected(void);
+
 #ifdef __cplusplus
 }
 #endif
