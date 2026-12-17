@@ -39,6 +39,16 @@ _Static_assert(S3_HD_FB_BYTES == 153600, "S3_HD_FB_BYTES must be 153600");
 
 static const char *TAG = "hmi_demo";
 
+/* GPIO ISR service 是进程级单例：boot_key_init() 在启动时安装一次，并把这个
+ * 状态告知 DVP 驱动（patches/espressif__esp_cam_sensor_2.7.0_dvp_isr_once.patch），
+ * 避免控制器每次创建都重复 gpio_install_isr_service() 刷屏。 */
+static bool s_gpio_isr_service_ready;
+bool hmi_gpio_isr_service_ready(void);
+bool hmi_gpio_isr_service_ready(void)
+{
+    return s_gpio_isr_service_ready;
+}
+
 /* 整页切换压力测试（回归用，默认关闭；置 1 后开机 6s 起每 400ms 切一页，共 60 次） */
 #define HMI_UI_STRESS 0
 
@@ -226,8 +236,12 @@ static void boot_key_init(void)
     /* UI 核：按键回调只投意图，和 UI 一起留在 Core 0 */
     xTaskCreatePinnedToCore(boot_task, "boot_task", 2560, NULL, 6, NULL, HMI_UI_CORE);
     ESP_LOGI("tasks", "boot_task: core=%d prio=6", HMI_UI_CORE);
-    if (gpio_install_isr_service(0) != ESP_OK) {
-        ESP_LOGW(TAG, "isr service already installed");
+    esp_err_t isr_ret = gpio_install_isr_service(0);
+    if (isr_ret == ESP_OK || isr_ret == ESP_ERR_INVALID_STATE) {
+        s_gpio_isr_service_ready = true;
+    }
+    if (isr_ret != ESP_OK && isr_ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "gpio isr service install failed");
     }
     gpio_isr_handler_add(BOOT_GPIO, boot_isr, NULL);
 }

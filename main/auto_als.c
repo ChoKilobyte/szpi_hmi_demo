@@ -26,6 +26,7 @@ static const char *TAG = "auto_als";
 #define AUTO_ALS_QUEUE_LEN  32
 #define AUTO_ALS_TICK_MS    50
 #define AUTO_ALS_MAX_BACKOFF 5
+#define AUTO_ALS_PENDING_TIMEOUT_US (10LL * 1000 * 1000)
 
 typedef enum {
     ALS_CMD_SCREEN = 0,
@@ -67,7 +68,10 @@ static uint32_t s_targets_posted;
 static uint32_t s_dropped_manual;
 static uint32_t s_dropped_screen;
 static uint32_t s_backoffs;
-static volatile bool s_capture_cancel;
+static bool s_capture_pending;       /* 已向摄像头任务投递采集请求，等待结果队列 */
+static uint32_t s_capture_seq;
+static uint32_t s_pending_seq;
+static int64_t s_capture_submit_us;
 static uint16_t s_last_pid;
 static uint16_t s_last_w;
 static uint16_t s_last_h;
@@ -92,12 +96,18 @@ static bool screen_active(void)
            !s_manual_hold && !s_disabled;
 }
 
+/* 只做非阻塞意图投递：取消在途采集并丢弃其后续结果（按 seq 匹配）。 */
+static void cancel_inflight_capture(void)
+{
+    als_camera_cancel_capture();
+    s_capture_pending = false;
+}
+
 static void enter_suspended(void)
 {
     const bool was_suspended = (s_state == AUTO_ALS_SUSPENDED);
-    if (als_camera_is_ready()) {
-        als_camera_suspend(true);
-    }
+    cancel_inflight_capture();
+    (void)als_camera_submit_suspend(true);
     s_state = AUTO_ALS_SUSPENDED;
     /* 只在真正发生状态迁移时打一条，避免滑条拖动/重复屏幕通知刷屏。 */
     if (!was_suspended) {
@@ -122,7 +132,8 @@ static void enter_wait(int64_t now)
 
 static void enter_backoff(int64_t now, esp_err_t why)
 {
-    als_camera_suspend(true);
+    cancel_inflight_capture();
+    (void)als_camera_submit_suspend(true);
     s_backoffs++;
     s_backoff_count++;
     s_state = AUTO_ALS_BACKOFF;
@@ -150,7 +161,8 @@ static void on_capture_failure(esp_err_t why, int64_t now)
     }
 }
 
-static void on_capture_success(const als_frame_t *frame, int64_t now)
+static void on_capture_success(const als_frame_t *frame,
+                               const als_camera_diag_t *diag, int64_t now)
 {
     s_consecutive_fail = 0;
     s_backoff_count = 0;
@@ -183,15 +195,14 @@ static void on_capture_success(const als_frame_t *frame, int64_t now)
     }
 
     if ((s_samples_ok % 20) == 1) {
-        als_camera_diag_t d;
-        als_camera_get_diag(&d);
+        const als_camera_diag_t *d = diag;
         ESP_LOGI(TAG, "diag: ok=%u bad=%u empty=%u timeout=%u err=%u alloc_fail=%u "
                  "reinit=%u pid=0x%02x %ux%u(src %ux%u) Y=%u L=%.2f map=%d cur=%d backoff=%u",
                  (unsigned)s_samples_ok, (unsigned)s_samples_bad,
-                 (unsigned)d.frames_empty, (unsigned)d.timeouts, (unsigned)d.errors,
-                 (unsigned)d.alloc_fail, (unsigned)d.reinits,
-                 (unsigned)d.pid, (unsigned)frame->width, (unsigned)frame->height,
-                 (unsigned)d.src_width, (unsigned)d.src_height,
+                 (unsigned)d->frames_empty, (unsigned)d->timeouts, (unsigned)d->errors,
+                 (unsigned)d->alloc_fail, (unsigned)d->reinits,
+                 (unsigned)d->pid, (unsigned)frame->width, (unsigned)frame->height,
+                 (unsigned)d->src_width, (unsigned)d->src_height,
                  (unsigned)frame->mean_y, r.l_avg, r.mapped, s_current,
                  (unsigned)s_backoffs);
         ESP_LOGI(TAG, "mem: internal=%u (largest %u) PSRAM=%u (largest %u) stack_hwm=%u",
@@ -224,8 +235,7 @@ static void handle_cmd(const als_cmd_t *cmd, int64_t now)
 
         if (!screen_active()) {
             s_dropped_screen++;
-            s_capture_cancel = true;    /* 尽早中止在途 DQBUF */
-            enter_suspended();
+            enter_suspended();          /* 内部 cancel + 投递挂起命令 */
         } else if (s_state == AUTO_ALS_SUSPENDED) {
             enter_settling(now);
         }
@@ -233,7 +243,6 @@ static void handle_cmd(const als_cmd_t *cmd, int64_t now)
     }
 
     case ALS_CMD_MANUAL:
-        s_capture_cancel = true;
         s_pwm_busy = false;
         s_manual_hold = true;
         s_hold_until_us = now +
@@ -251,6 +260,9 @@ static void handle_cmd(const als_cmd_t *cmd, int64_t now)
     case ALS_CMD_SETTLED:
         if (screen_active() &&
                 (s_state == AUTO_ALS_WAIT_SAMPLE || s_state == AUTO_ALS_CAPTURING)) {
+            if (s_state == AUTO_ALS_CAPTURING) {
+                cancel_inflight_capture();
+            }
             enter_settling(now);
         }
         break;
@@ -262,7 +274,7 @@ static void handle_cmd(const als_cmd_t *cmd, int64_t now)
     case ALS_CMD_PWM_BUSY:
         s_pwm_busy = cmd->a != 0;
         if (s_pwm_busy) {
-            s_capture_cancel = true;
+            cancel_inflight_capture();
             if (screen_active() &&
                     (s_state == AUTO_ALS_WAIT_SAMPLE || s_state == AUTO_ALS_CAPTURING)) {
                 enter_settling(now);
@@ -270,6 +282,9 @@ static void handle_cmd(const als_cmd_t *cmd, int64_t now)
         } else if (screen_active() &&
                    (s_state == AUTO_ALS_SETTLING || s_state == AUTO_ALS_WAIT_SAMPLE ||
                     s_state == AUTO_ALS_CAPTURING)) {
+            if (s_state == AUTO_ALS_CAPTURING) {
+                cancel_inflight_capture();
+            }
             enter_settling(now);
         }
         break;
@@ -319,63 +334,22 @@ static void run_state(int64_t now)
             break;
         }
 
-        s_capture_cancel = false;
-        esp_err_t err = ESP_OK;
-        if (!als_camera_is_ready()) {
-            err = als_camera_init();
-            if (err == ESP_OK) {
-                als_camera_diag_t init_diag;
-                als_camera_get_diag(&init_diag);
-                s_last_pid = init_diag.pid;
+        if (s_capture_pending) {
+            if (now - s_capture_submit_us > AUTO_ALS_PENDING_TIMEOUT_US) {
+                /* 摄像头任务长时间无回传：按超时故障退避，不能让状态机卡死。 */
+                cancel_inflight_capture();
+                on_capture_failure(ESP_ERR_TIMEOUT, now);
             }
-        }
-
-        if (s_capture_cancel) {
-            enter_suspended();
             break;
         }
 
-        als_frame_t frame = {0};
-        if (err == ESP_OK) {
-            err = als_camera_capture_ex(&frame, &s_capture_cancel);
+        /* UI/状态机只做非阻塞投递；init/ioctl/取帧/降采样全在 als_cam 任务。 */
+        uint32_t seq = ++s_capture_seq;
+        if (als_camera_submit_capture(seq) == ESP_OK) {
+            s_capture_pending = true;
+            s_pending_seq = seq;
+            s_capture_submit_us = now;
         }
-        if (s_capture_cancel) {
-            /* 采集被熄屏/手动暂停/PWM 斜坡打断：不算故障；是否断电由
-             * 下一条屏幕状态命令决定。 */
-            enter_settling(now);
-            break;
-        }
-        if (err != ESP_OK) {
-            /* 内容无效（全黑/饱和/镜头遮挡）是软失败：不进窗口、不升级为
-             * 驱动退避；只有驱动/超时/内存错误才累计连续失败。 */
-            if (err == ESP_ERR_INVALID_RESPONSE && als_camera_is_ready()) {
-                s_samples_bad++;
-                /* 每 10 次静默失败最多打 1 条（首次立即打），避免坏画面刷屏。 */
-                if ((++s_invalid_silent % 10U) == 1U) {
-                    const uint32_t total = frame.total_pixels;
-                    ESP_LOGI(TAG, "内容无效静默跳过 #%u: mean_y=%u dark=%u/%u(%.1f%%) "
-                             "sat=%u/%u(%.1f%%) invalid=%s",
-                             (unsigned)s_invalid_silent, (unsigned)frame.mean_y,
-                             (unsigned)frame.dark_pixels, (unsigned)total,
-                             total ? (100.0f * (float)frame.dark_pixels / (float)total) : 0.0f,
-                             (unsigned)frame.sat_pixels, (unsigned)total,
-                             total ? (100.0f * (float)frame.sat_pixels / (float)total) : 0.0f,
-                             als_algo_invalid_reason(&frame));
-                }
-                enter_wait(now);
-                break;
-            }
-            on_capture_failure(err, now);
-            break;
-        }
-
-        als_camera_diag_t diag;
-        als_camera_get_diag(&diag);
-        s_last_pid = diag.pid;
-        s_last_w = frame.width;
-        s_last_h = frame.height;
-
-        on_capture_success(&frame, now);
         break;
     }
 
@@ -404,6 +378,57 @@ static void run_state(int64_t now)
     }
 }
 
+/* 非阻塞消费摄像头任务回传的结果；过期/已取消请求（seq 不匹配）直接丢弃。 */
+static void poll_capture_results(int64_t now)
+{
+    als_camera_result_t res;
+    while (als_camera_try_get_result(&res)) {
+        if (!s_capture_pending || res.seq != s_pending_seq) {
+            continue;
+        }
+        if (s_state != AUTO_ALS_CAPTURING) {
+            s_capture_pending = false;
+            continue;
+        }
+        s_capture_pending = false;
+
+        if (res.cancelled) {
+            /* 被熄屏/手动暂停/PWM 斜坡打断：不算故障；是否断电由
+             * 下一条屏幕状态命令决定。 */
+            enter_settling(now);
+            continue;
+        }
+        if (res.err != ESP_OK) {
+            /* 内容无效（全黑/饱和/镜头遮挡）是软失败：不进窗口、不升级为
+             * 驱动退避；只有驱动/超时/内存错误才累计连续失败。 */
+            if (res.err == ESP_ERR_INVALID_RESPONSE && res.ready) {
+                s_samples_bad++;
+                /* 每 10 次静默失败最多打 1 条（首次立即打），避免坏画面刷屏。 */
+                if ((++s_invalid_silent % 10U) == 1U) {
+                    const uint32_t total = res.frame.total_pixels;
+                    ESP_LOGI(TAG, "内容无效静默跳过 #%u: mean_y=%u dark=%u/%u(%.1f%%) "
+                             "sat=%u/%u(%.1f%%) invalid=%s",
+                             (unsigned)s_invalid_silent, (unsigned)res.frame.mean_y,
+                             (unsigned)res.frame.dark_pixels, (unsigned)total,
+                             total ? (100.0f * (float)res.frame.dark_pixels / (float)total) : 0.0f,
+                             (unsigned)res.frame.sat_pixels, (unsigned)total,
+                             total ? (100.0f * (float)res.frame.sat_pixels / (float)total) : 0.0f,
+                             als_algo_invalid_reason(&res.frame));
+                }
+                enter_wait(now);
+                continue;
+            }
+            on_capture_failure(res.err, now);
+            continue;
+        }
+
+        s_last_pid = res.diag.pid;
+        s_last_w = res.frame.width;
+        s_last_h = res.frame.height;
+        on_capture_success(&res.frame, &res.diag, now);
+    }
+}
+
 static void auto_als_task(void *arg)
 {
     (void)arg;
@@ -414,7 +439,9 @@ static void auto_als_task(void *arg)
         if (xQueueReceive(s_queue, &cmd, pdMS_TO_TICKS(AUTO_ALS_TICK_MS)) == pdTRUE) {
             handle_cmd(&cmd, esp_timer_get_time());
         }
-        run_state(esp_timer_get_time());
+        int64_t now = esp_timer_get_time();
+        poll_capture_results(now);
+        run_state(now);
     }
 }
 
@@ -426,6 +453,11 @@ esp_err_t auto_als_start(void)
 #else
     if (s_task) {
         return ESP_OK;
+    }
+
+    if (als_camera_service_start() != ESP_OK) {
+        ESP_LOGE(TAG, "摄像头 IO 任务启动失败（自动亮度降级）");
+        return ESP_ERR_NO_MEM;
     }
 
     s_queue = xQueueCreate(AUTO_ALS_QUEUE_LEN, sizeof(als_cmd_t));
@@ -454,7 +486,7 @@ esp_err_t auto_als_start(void)
 void auto_als_notify_screen(bool screen_off, bool screensaver, bool alert)
 {
     if (screen_off || screensaver || alert) {
-        s_capture_cancel = true;
+        als_camera_cancel_capture();
     }
     if (!s_queue) {
         return;
@@ -472,7 +504,7 @@ void auto_als_notify_screen(bool screen_off, bool screensaver, bool alert)
 
 void auto_als_notify_manual(int brightness)
 {
-    s_capture_cancel = true;
+    als_camera_cancel_capture();
     if (!s_queue) {
         return;
     }
@@ -485,7 +517,7 @@ void auto_als_notify_manual(int brightness)
 void auto_als_notify_pwm_busy(bool busy)
 {
     if (busy) {
-        s_capture_cancel = true;
+        als_camera_cancel_capture();
     }
     if (!s_queue) {
         return;

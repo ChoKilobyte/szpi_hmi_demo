@@ -6,8 +6,12 @@
  * 架构文档《架构_摄像头环境光.md》§4.1 / §10.1 的落地：
  *   - 复用 BSP 的 I2C0（esp_video init_sccb=false + 外部 i2c_master_bus_handle_t）
  *   - XCLK 由 LCD_CAM 的 DVP 时钟路径输出，不占用背光 LEDC timer0/channel0
- *   - 只服务于 auto_als_task：初始化、单帧、挂起/断电都串行调用
- *   - 不向外暴露帧指针；统计结果在返回前算完，帧缓冲随即 STREAMOFF + REQBUFS(0)
+ *   - 所有摄像头 IO（init/ioctl/取帧/降采样/挂起）只在一个低优先级
+ *     als_cam 任务里串行执行；其他任务通过命令队列投递采集请求，
+ *     通过结果队列取回帧统计，绝不直接触碰驱动
+ *   - 不向外暴露帧指针；统计结果在返回前算完
+ *   - 初始化后保持流与缓冲常驻，capture 只做 DQBUF/QBUF，不在每次采集里
+ *     重复 STREAMON/STREAMOFF（避免 DVP 控制器与 GPIO ISR 反复重建）
  *
  * 失败一律返回 esp_err_t，不 abort、不 ESP_ERROR_CHECK；调用方按静默降级处理。
  */
@@ -63,15 +67,42 @@ typedef struct {
     uint32_t reinits;
 } als_camera_diag_t;
 
-/* 上电 + 初始化 esp_video + 打开 /dev/video2 + 选择官方 QVGA Gray 格式。
- * 失败时自行清理已申请资源并断电；可重复调用重试。 */
+typedef struct {
+    uint32_t seq;               /* 与提交时相同的请求序号，用于丢弃过期结果 */
+    esp_err_t err;              /* 本次采集结果（ESP_OK / 软失败 / 结构性失败） */
+    bool     ready;             /* 本次采集结束后摄像头是否仍就绪 */
+    bool     cancelled;         /* 被 cancel 请求中止 */
+    als_frame_t frame;          /* 帧统计（err 非 ESP_OK 时字段可能仅部分有效） */
+    als_camera_diag_t diag;     /* 采集结束时的诊断快照 */
+} als_camera_result_t;
+
+/* 创建低优先级摄像头 IO 任务（Core0，优先级<=2，栈 6KB）以及命令/结果队列。
+ * 幂等，非阻塞；不在此处初始化摄像头硬件。 */
+esp_err_t als_camera_service_start(void);
+
+/* 非阻塞提交一次采集请求。队列满返回 ESP_ERR_TIMEOUT，调用方下一 tick 重试。 */
+esp_err_t als_camera_submit_capture(uint32_t seq);
+
+/* 非阻塞提交挂起/断电请求（deep=true 时反初始化 esp_video 并断电）。 */
+esp_err_t als_camera_submit_suspend(bool deep);
+
+/* 非阻塞尝试取回一条结果；无结果返回 false。 */
+bool als_camera_try_get_result(als_camera_result_t *out);
+
+/* 请求中止在途采集（熄屏/手动/斜坡打断）；线程安全、非阻塞。 */
+void als_camera_cancel_capture(void);
+
+/* 以下同步接口仅供 als_camera 内部服务任务使用。
+ * 其他任务必须走 submit/try_get_result 队列接口，避免阻塞 UI/状态机任务。
+ * 上电 + 初始化 esp_video + 打开 /dev/video2 + 选择官方 QVGA Gray 格式 +
+ * 建立常驻流；失败时自行清理已申请资源并断电；可重复调用重试。 */
 esp_err_t als_camera_init(void);
 
-/* 单帧事务：REQBUFS(2) → QBUF → STREAMON → 每次固定丢弃 8 帧等 AE 收敛 →
- * DQBUF 1 帧 → 校验长度/索引/映射 → 2x2 降采样统计 → STREAMOFF → munmap →
- * REQBUFS(0)。准备帧的 Y 均值会限频打日志，便于确认 AE 收敛过程。
+/* 单帧事务（仅在常驻流已建立后）：丢弃 8 帧等 AE 收敛 → DQBUF 1 帧 →
+ * 校验长度/索引/映射 → 2x2 降采样统计 → QBUF。准备帧的 Y 均值会限频打日志。
  * 空帧/短帧/NULL 缓冲一律计入失败并重试，绝不解引用；返回时保证无帧指针外流。
- * cancel 非 NULL 时在每次 DQBUF 前检查；熄屏/手动暂停可在 ≤500ms 内中止。 */
+ * cancel 非 NULL 时在每次 DQBUF 前检查；熄屏/手动暂停可在 ≤500ms 内中止。
+ * 不执行 STREAMON/STREAMOFF、不重新初始化 DVP/ISR。 */
 esp_err_t als_camera_capture_ex(als_frame_t *out, const volatile bool *cancel);
 esp_err_t als_camera_capture(als_frame_t *out);
 
