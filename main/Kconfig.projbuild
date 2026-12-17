@@ -61,14 +61,6 @@ menu "家居智能管家 · 网络配置"
                 更可靠的做法是用设置页「方向校准」（运行时写 NVS），这里的值只作为
                 **未校准前**的兜底。
 
-        config HMI_ORIENT_DEBUG_CYCLE
-            bool "调试：双击 BOOT 强制切换 0°/180°"
-            default n
-            help
-                打开后在非长按的情况下 400ms 内连按两次 BOOT，会强制在 0°/180°
-                之间切换，用来验证旋转渲染与触摸坐标同步（第一次点击仍会触发 PTT）。
-                验证完请关闭。
-
         config HMI_ORIENT_SELFTEST
             bool "开机自检：10s 后自动 0°→180°→0° 各切一次"
             default n

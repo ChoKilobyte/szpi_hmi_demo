@@ -33,6 +33,12 @@
 #define QUICK_VOL_Y 168
 #define QUICK_VOL_W 304
 #define QUICK_VOL_H 64
+#define QUICK_ROTATE_X 150
+#define QUICK_ROTATE_Y 18
+#define QUICK_ROTATE_W 80
+#define QUICK_ROTATE_H 28
+#define QUICK_AUTO_ROTATE_X 232
+#define QUICK_AUTO_ROTATE_W 76
 
 #define MIJIA_SUM_Y 64
 #define MIJIA_LIST_X 8
@@ -76,7 +82,7 @@ static void draw_pill(s3_hd_canvas_t *c, int right, int y, const char *text,
 }
 
 /* 题签分两层：静态白瓷卡/返回键/标题/回纹带只画进背景帧缓冲；右侧状态丸
- * 随音乐/米家/自动亮度状态变化，留给动态层。 */
+ * 或快捷页旋转控制随状态变化，留给动态层。 */
 static void draw_header_bg(s3_hd_canvas_t *c, int xoff,
                            const char *kicker, const char *title)
 {
@@ -263,10 +269,22 @@ static void render_quick_bg(s3_hd_canvas_t *c, int xoff)
 
 static void render_quick_fg(s3_hd_canvas_t *c, const ui_qh_state_t *st, int xoff)
 {
-    const char *pill = !st->auto_available ? "自动 不可用"
-                      : (st->auto_on ? "自动 开" : "自动 关");
-    uint16_t dot = (st->auto_available && st->auto_on) ? QH_BLUE : QH_INK4;
-    draw_header_fg(c, xoff, pill, dot);
+    int rx = sx(xoff, QUICK_ROTATE_X);
+    int ry = QUICK_ROTATE_Y;
+    int ax = sx(xoff, QUICK_AUTO_ROTATE_X);
+    if (clip_hits(c, rx, ry, QUICK_ROTATE_W + 2 + QUICK_AUTO_ROTATE_W,
+                  QUICK_ROTATE_H)) {
+        char label[40];
+        snprintf(label, sizeof(label), "旋转屏幕 %d°", st->rotation);
+        s3_hd_fill_round_rect(c, rx, ry, QUICK_ROTATE_W, QUICK_ROTATE_H, 14, QH_CTA_BG);
+        qh_stroke_round(c, rx, ry, QUICK_ROTATE_W, QUICK_ROTATE_H, 14, QH_BLUE, 70);
+        qh_stroke_round(c, rx + 1, ry + 1, QUICK_ROTATE_W - 2, QUICK_ROTATE_H - 2,
+                        13, QH_WHITE, 150);
+        qh_text_center(c, &ui_font_8_medium, label, rx + QUICK_ROTATE_W / 2, ry + 9,
+                       QH_BLUE_DEEP, 255, 0);
+        qh_text(c, &ui_font_8_medium, "自动旋转", ax + 2, ry + 7, QH_INK2, 235, 0);
+        qh_switch(c, ax + 36, ry + 4, st->auto_rotate, 255);
+    }
 
     int bx = sx(xoff, QUICK_BRIGHT_X);
     int by = QUICK_BRIGHT_Y;
@@ -483,7 +501,14 @@ ui_qh_hit_t ui_qh_pages_hit(ui_qh_page_t page, int x, int y)
             else if (x >= 252 && x < 292) hit.action = UI_QH_TAP_MUSIC_NEXT;
         }
     } else if (page == UI_QH_PAGE_QUICK) {
-        if (x >= 256 && x < 300 && y >= 68 && y < 108) {
+        if (y >= QUICK_ROTATE_Y && y < QUICK_ROTATE_Y + QUICK_ROTATE_H) {
+            if (x >= QUICK_ROTATE_X && x < QUICK_ROTATE_X + QUICK_ROTATE_W) {
+                hit.action = UI_QH_TAP_ROTATE;
+            } else if (x >= QUICK_AUTO_ROTATE_X &&
+                       x < QUICK_AUTO_ROTATE_X + QUICK_AUTO_ROTATE_W) {
+                hit.action = UI_QH_TAP_AUTO_ROTATE;
+            }
+        } else if (x >= 256 && x < 300 && y >= 68 && y < 108) {
             hit.action = UI_QH_TAP_AUTO;
         }
     } else if (page == UI_QH_PAGE_MIJIA) {

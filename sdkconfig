@@ -1007,8 +1007,6 @@ CONFIG_HMI_AUDIO_SELFTEST=y
 # default:
 CONFIG_HMI_ORIENT_OFFSET_DEG=90
 # default:
-# CONFIG_HMI_ORIENT_DEBUG_CYCLE is not set
-# default:
 # CONFIG_HMI_ORIENT_SELFTEST is not set
 # end of 屏幕方向（姿态自动旋转）
 

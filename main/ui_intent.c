@@ -237,6 +237,11 @@ static void ui_evt_dispatch(const ui_evt_t *e)
         ui_face_set_display_off(e->arg1 != 0);
         break;
     case UI_EVT_AUTO_ROTATE:
+        ui_hd_home_set_auto_rotate(e->arg1 != 0);
+        break;
+    case UI_EVT_DISPLAY_ROTATION:
+        ui_hd_home_set_rotation(e->arg1);
+        break;
     case UI_EVT_ORIENT_CALIBRATED:
     default:
         break;

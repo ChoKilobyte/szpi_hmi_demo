@@ -58,10 +58,10 @@ typedef enum {
     INTENT_AIRPLAY_VOLUME,  // payload = 0..100：远端（iPhone）音量
     INTENT_AIRPLAY_META,    // text = "曲名 - 艺术家"：元数据
     INTENT_AIRPLAY_PROGRESS,// payload = 位置(s)，payload2 = 总时长(s)
-    /* 屏幕方向（姿态自动旋转） */
+    /* 屏幕方向（姿态自动旋转 + 快捷页手动翻转） */
     INTENT_ROTATE,          // payload = 0/180：应用显示方向（硬件镜像 + 触摸同步）
-    INTENT_AUTO_ROTATE_SET, // payload = 0/1：设置页开关（写 NVS）
-    INTENT_ROTATE_DEBUG_NEXT, // 调试：强制切下一个方向（Kconfig 开关打开时可用）
+    INTENT_ROTATE_DISPLAY,  // 手动翻转 0°/180°，并关闭自动旋转（写 NVS）
+    INTENT_AUTO_ROTATE_SET, // payload = 0/1：快捷页自动旋转开关（写 NVS）
     INTENT_ORIENT_CALIBRATE,  // 设置页「校准」：当前姿态记为 0° 基准（写 NVS）
     /* 以下由 esp_timer 超时回调投回总线，驱动聆听→思考→播报→待机流程 */
     INTENT_T_LISTEN_END, // 聆听 5s 到（或再次 PTT）
@@ -117,7 +117,8 @@ typedef enum {
     UI_EVT_MUSIC_META,   // text：远端曲名（覆盖假曲名）
     UI_EVT_MUSIC_PROGRESS, // arg1 = 位置(s)，arg2 = 总时长(s)：真实进度校正
     UI_EVT_MUSIC_ARTWORK,  // arg1 = lv_img_dsc_t*（已解码 RGB565，LVGL 任务里接管并显示）
-    UI_EVT_AUTO_ROTATE,    // arg1 = 0/1：设置页「旋转」开关同步
+    UI_EVT_AUTO_ROTATE,    // arg1 = 0/1：快捷页「自动旋转」开关同步
+    UI_EVT_DISPLAY_ROTATION, // arg1 = 0/180：当前显示方向同步
     UI_EVT_ORIENT_CALIBRATED, // arg1 = 1：校准成功（更新"已校准"提示）
     UI_EVT_OUTPUT_RMS,   // arg1 = 0..100：扬声器输出包络 → 嘴型/说话弧
     UI_EVT_MUSIC_PCM,    // arg1 = 4×8bit 频段包络，arg2 = 总输出音量

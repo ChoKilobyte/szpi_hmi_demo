@@ -311,14 +311,14 @@ esp_err_t orientation_calibrate(void)
     return ESP_OK;
 }
 
-void orientation_force_next(void)
+void orientation_flip(void)
 {
     int next = (s_applied == 0) ? 180 : 0;
     s_applied = next;
     s_cand = -1;
     s_cand_ms = 0;
     intent_post(INTENT_ROTATE, next);
-    ESP_LOGI(TAG, "debug: force rotation -> %d°", next);
+    ESP_LOGI(TAG, "manual rotation -> %d°", next);
 }
 
 #if CONFIG_HMI_ORIENT_SELFTEST

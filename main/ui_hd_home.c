@@ -159,6 +159,8 @@ static int s_volume = 70;
 static int s_brightness = 100;
 static bool s_auto_on = true;
 static bool s_auto_available = true;
+static bool s_auto_rotate = true;
+static int s_rotation = 0;
 static char s_ambient[32] = "环境光未知";
 static uint32_t s_ambient_check_ms;
 static uint32_t s_summary_check_ms;
@@ -1095,6 +1097,8 @@ static void build_page_state(ui_qh_state_t *st)
     st->brightness = s_brightness;
     st->auto_on = s_auto_on;
     st->auto_available = s_auto_available;
+    st->auto_rotate = s_auto_rotate;
+    st->rotation = s_rotation;
     st->dragging = (uint8_t)s_drag_slider;
     copy_str(st->ambient, sizeof(st->ambient), s_ambient);
 
@@ -1702,6 +1706,14 @@ static void handle_page_tap(int x, int y)
         redraw_region(8, 8, 304, 48);
         redraw_region(8, 64, 304, 96);
         break;
+    case UI_QH_TAP_ROTATE:
+        intent_post(INTENT_ROTATE_DISPLAY, 0);
+        break;
+    case UI_QH_TAP_AUTO_ROTATE:
+        s_auto_rotate = !s_auto_rotate;
+        intent_post(INTENT_AUTO_ROTATE_SET, s_auto_rotate ? 1 : 0);
+        redraw_region(8, 8, 304, 48);
+        break;
     case UI_QH_TAP_MIJIA_SWITCH:
         toggle_mijia_row(hit.row);
         break;
@@ -2283,6 +2295,24 @@ void ui_hd_home_set_auto_brightness(bool on)
     }
 }
 
+void ui_hd_home_set_rotation(int deg)
+{
+    if (!s_ready || (deg != 0 && deg != 180) || s_rotation == deg) return;
+    s_rotation = deg;
+    if (s_view == UI_QH_PAGE_QUICK) {
+        redraw_region(8, 8, 304, 48);
+    }
+}
+
+void ui_hd_home_set_auto_rotate(bool on)
+{
+    if (!s_ready || s_auto_rotate == on) return;
+    s_auto_rotate = on;
+    if (s_view == UI_QH_PAGE_QUICK) {
+        redraw_region(8, 8, 304, 48);
+    }
+}
+
 void ui_hd_home_set_failed(const char *reason, int duration_ms)
 {
     if (!s_ready) return;
@@ -2486,6 +2516,8 @@ bool ui_hd_home_create(lv_obj_t *parent)
     s_brightness = 100;
     s_auto_on = true;
     s_auto_available = true;
+    s_auto_rotate = true;
+    s_rotation = 0;
     strcpy(s_ambient, "环境光未知");
     s_ambient_check_ms = 0;
     s_summary_check_ms = 0;

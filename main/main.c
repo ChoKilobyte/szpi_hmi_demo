@@ -106,9 +106,11 @@ static void timers_init(void)
     }
 }
 
-/*---------------- BOOT 键（GPIO0 上拉，下降沿中断；短按=PTT，长按3s=告警演示） ----------------*/
-#define BOOT_GPIO        GPIO_NUM_0
-#define LONG_PRESS_MS    3000
+/*---------------- BOOT 键（GPIO0 上拉，下降沿中断） ----------------*/
+/* 短按=PTT（等待双击窗口），双击=手动翻转屏幕，长按3s=告警演示。 */
+#define BOOT_GPIO             GPIO_NUM_0
+#define LONG_PRESS_MS         3000
+#define DOUBLE_CLICK_WINDOW_US 400000
 
 static QueueHandle_t s_boot_q = NULL;
 
@@ -123,13 +125,35 @@ static void boot_task(void *arg)
 {
     (void)arg;
     uint32_t n;
-#if CONFIG_HMI_ORIENT_DEBUG_CYCLE
-    int64_t last_click_us = 0;
-#endif
+    bool pending_click = false;
+    int64_t first_click_us = 0;
     for (;;) {
-        if (xQueueReceive(s_boot_q, &n, portMAX_DELAY) != pdTRUE) continue;
+        TickType_t wait = portMAX_DELAY;
+        if (pending_click) {
+            int64_t remaining_us = DOUBLE_CLICK_WINDOW_US -
+                                   (esp_timer_get_time() - first_click_us);
+            wait = remaining_us > 0 ? pdMS_TO_TICKS((remaining_us + 999) / 1000) : 0;
+        }
+        if (xQueueReceive(s_boot_q, &n, wait) != pdTRUE) {
+            if (pending_click &&
+                esp_timer_get_time() - first_click_us >= DOUBLE_CLICK_WINDOW_US) {
+                pending_click = false;
+                intent_post(INTENT_PTT, 0);            // 单击：窗口结束后才进聆听
+            }
+            continue;
+        }
+
         vTaskDelay(pdMS_TO_TICKS(30));                 // 消抖
         if (gpio_get_level(BOOT_GPIO) != 0) continue;  // 抖动，忽略
+
+        int64_t pressed_us = esp_timer_get_time();
+        bool double_click = pending_click &&
+                            pressed_us - first_click_us < DOUBLE_CLICK_WINDOW_US;
+        if (pending_click && !double_click) {
+            /* 第二次按下时窗口已过：先补发上一次单击，本次重新等待判定。 */
+            pending_click = false;
+            intent_post(INTENT_PTT, 0);
+        }
 
         int held_ms = 0;
         bool long_fired = false;
@@ -141,20 +165,17 @@ static void boot_task(void *arg)
                 intent_post(INTENT_ALERT_DEMO, 0);     // 长按 3s：告警演示
             }
         }
-        if (!long_fired) {
-#if CONFIG_HMI_ORIENT_DEBUG_CYCLE
-            /* 调试：双击 BOOT 强制切 0°↔180°，用来验证旋转渲染/触摸同步。
-             * 注意第一次点击仍会进聆听（PTT），这是调试开关打开时的预期行为。 */
-            int64_t now = esp_timer_get_time();
-            if (last_click_us != 0 && (now - last_click_us) < 400000) {
-                last_click_us = 0;
-                intent_post(INTENT_ROTATE_DEBUG_NEXT, 0);
-                continue;
-            }
-            last_click_us = now;
-#endif
-            intent_post(INTENT_PTT, 0);                // 短按：PTT 进聆听
+        if (long_fired) {
+            pending_click = false;                     // 长按取消未决单击/双击
+            continue;
         }
+        if (double_click) {
+            pending_click = false;
+            intent_post(INTENT_ROTATE_DISPLAY, 0);     // 双击只翻转，不触发 PTT
+            continue;
+        }
+        pending_click = true;
+        first_click_us = esp_timer_get_time();
     }
 }
 
@@ -821,10 +842,18 @@ static void intent_router(const intent_t *it)
         esp_err_t err = bsp_display_set_rotation(deg);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "rotate %d failed: %s", deg, esp_err_to_name(err));
+        } else {
+            ui_post_evt(UI_EVT_DISPLAY_ROTATION, deg, NULL);
         }
         /* 不弹 Toast：转屏本身是自解释的；校准时另有「方向已校准」提示 */
         break;
     }
+
+    case INTENT_ROTATE_DISPLAY:
+        orientation_set_auto(false);
+        orientation_flip();
+        ui_post_evt(UI_EVT_AUTO_ROTATE, 0, NULL);
+        break;
 
     case INTENT_ORIENT_CALIBRATE: {
         esp_err_t err = orientation_calibrate();
@@ -840,12 +869,9 @@ static void intent_router(const intent_t *it)
 
     case INTENT_AUTO_ROTATE_SET:
         orientation_set_auto(it->payload != 0);
-        ui_post_evt(UI_EVT_AUTO_ROTATE, it->payload != 0, NULL);
-        ui_post_evt(UI_EVT_TOAST, 0, it->payload ? "旋转开" : "旋转关");
-        break;
-
-    case INTENT_ROTATE_DEBUG_NEXT:
-        orientation_force_next();
+        ui_post_evt(UI_EVT_AUTO_ROTATE, orientation_get_auto(), NULL);
+        ui_post_evt(UI_EVT_TOAST, 0,
+                    orientation_get_auto() ? "自动旋转 · 已开启" : "自动旋转 · 已关闭");
         break;
 
     /*---------------- 摄像头环境光：自动目标与限速斜坡 ----------------*/
@@ -934,6 +960,8 @@ void app_main(void)
         ui_post_evt(UI_EVT_VOLUME, s_volume, NULL);
         ui_post_evt(UI_EVT_BRIGHTNESS, s_brightness, NULL);
         ui_post_evt(UI_EVT_AUTO_BRIGHTNESS, s_auto_brightness_enabled, NULL);
+        ui_post_evt(UI_EVT_AUTO_ROTATE, orientation_get_auto(), NULL);
+        ui_post_evt(UI_EVT_DISPLAY_ROTATION, orientation_get_angle(), NULL);
         ESP_LOGI(TAG, "[mem] ui built (qinghua): internal=%u B (largest %u B) PSRAM=%u B",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),

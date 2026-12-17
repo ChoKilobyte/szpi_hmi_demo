@@ -61,6 +61,8 @@ typedef struct {
     uint8_t dragging;               /* 0 无 / 1 亮度 / 2 音量，仅滑条光晕 */
     bool auto_on;
     bool auto_available;
+    bool auto_rotate;
+    int rotation;                   /* 当前显示方向：0 / 180 */
     char ambient[32];               /* “环境光 320 lx” / “环境光未知” */
 
     int rows;                       /* 仅实际可控（present && power_known） */
@@ -84,6 +86,8 @@ typedef enum {
     UI_QH_TAP_MUSIC_PLAY,
     UI_QH_TAP_MUSIC_NEXT,
     UI_QH_TAP_AUTO,
+    UI_QH_TAP_ROTATE,
+    UI_QH_TAP_AUTO_ROTATE,
     UI_QH_TAP_MIJIA_SWITCH,
 } ui_qh_tap_t;
 

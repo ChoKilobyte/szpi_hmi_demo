@@ -34,8 +34,8 @@ float orientation_get_ref(void);         /* 当前等效零点（校准值或编
 int orientation_get_angle(void);      /* 当前显示方向：0 / 180 */
 int orientation_get_detected(void);   /* 最近一次四档分类：0/90/180/270，-1 未定 */
 
-/* 调试：强制在 0°/180° 之间切一次（Kconfig HMI_ORIENT_DEBUG_CYCLE） */
-void orientation_force_next(void);
+/* 手动在 0°/180° 之间翻转，并清除未确认的自动旋转候选。 */
+void orientation_flip(void);
 
 #if CONFIG_HMI_ORIENT_SELFTEST
 /* 开机自检：10s 后 0→180，3s 后 180→0（Kconfig HMI_ORIENT_SELFTEST） */

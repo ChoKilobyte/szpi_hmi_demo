@@ -38,6 +38,8 @@ void ui_hd_home_set_airplay(bool active);
 void ui_hd_home_set_volume(int percent);
 void ui_hd_home_set_brightness(int percent);
 void ui_hd_home_set_auto_brightness(bool on);
+void ui_hd_home_set_rotation(int deg);
+void ui_hd_home_set_auto_rotate(bool on);
 
 /* 模型快照（LVGL 任务内复制展示字段；不持有 home_model 内部指针）。 */
 void ui_hd_home_apply_snapshot(const home_snapshot_t *snap);
