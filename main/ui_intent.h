@@ -77,6 +77,7 @@ typedef enum {
     /* 语音 AI 链路（《架构_语音AI链路》§8 / §10） */
     INTENT_MQTT_STATE,             // payload = 0/1：MQTT 连接状态（mijia_service 投递）
     INTENT_VOICE_EVT,              // payload = voice_ui_evt_t，payload2 = 参数，generation = 本地代际
+    INTENT_MOOD,                   // text = 中文 mood 标签，payload = valence*100，payload2 = arousal*100
 } intent_type_t;
 
 typedef struct {
@@ -122,7 +123,7 @@ typedef enum {
     UI_EVT_ORIENT_CALIBRATED, // arg1 = 1：校准成功（更新"已校准"提示）
     UI_EVT_OUTPUT_RMS,   // arg1 = 0..100：扬声器输出包络 → 嘴型/说话弧
     UI_EVT_MUSIC_PCM,    // arg1 = 4×8bit 频段包络，arg2 = 总输出音量
-    UI_EVT_EMOTION,      // text = emotion；单列覆盖队列，新事件替换旧事件
+    UI_EVT_EMOTION,      // text = emotion/mood（arg1/arg2 = valence/arousal×100）；单列覆盖队列，新事件替换旧事件
     UI_EVT_SUBTITLE,     // text = 一行短句（字幕开关默认关闭）
     UI_EVT_ACTIVITY,     // 唤醒/拿起等活动：退出屏保并重置 30s 计时
     UI_EVT_DISPLAY_OFF,  // arg1 = 1 熄屏 / 0 恢复：同步门控 GIF、脸部和频谱定时器

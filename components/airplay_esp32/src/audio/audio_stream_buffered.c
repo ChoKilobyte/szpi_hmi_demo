@@ -12,12 +12,14 @@
 #include "airplay_tasks.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "freertos/idf_additions.h"
 
 #include "audio_crypto.h"
 #include "network/socket_utils.h"
 
 #define BUFFERED_AUDIO_PACKET_SIZE 8192
-#define AUDIO_BUFFERED_STACK_SIZE  4096
+#define AUDIO_BUFFERED_STACK_SIZE  6144
+#define BUFFERED_AUDIO_TASK_PRIORITY 12
 
 static const char *TAG = "audio_buf";
 
@@ -173,7 +175,7 @@ static void buffered_audio_task(void *pvParameters) {
   }
 
   state->buffered_task_handle = NULL;
-  vTaskDelete(NULL);
+  vTaskDeleteWithCaps(NULL);
 }
 
 static bool buffered_wait_for_task_stopped(audio_receiver_state_t *state,
@@ -210,10 +212,22 @@ static esp_err_t buffered_start(audio_stream_t *stream, uint16_t port) {
 
   state->buffered_task_handle = NULL;
   BaseType_t task_ret =
-      xTaskCreatePinnedToCore(buffered_audio_task, "buff_audio",
-                              AUDIO_BUFFERED_STACK_SIZE, stream, 5,
-                              &state->buffered_task_handle, AIRPLAY_AUDIO_CORE);
-  ESP_LOGI(TAG, "buff_audio: core=%d prio=5", AIRPLAY_AUDIO_CORE);
+      xTaskCreatePinnedToCoreWithCaps(buffered_audio_task, "buff_audio",
+                                      AUDIO_BUFFERED_STACK_SIZE, stream,
+                                      BUFFERED_AUDIO_TASK_PRIORITY,
+                                      &state->buffered_task_handle,
+                                      AIRPLAY_AUDIO_CORE,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (task_ret != pdPASS || !state->buffered_task_handle) {
+    ESP_LOGW(TAG, "buff_audio PSRAM 栈创建失败，回退内部 RAM");
+    task_ret = xTaskCreatePinnedToCoreWithCaps(
+        buffered_audio_task, "buff_audio", AUDIO_BUFFERED_STACK_SIZE, stream,
+        BUFFERED_AUDIO_TASK_PRIORITY,
+        &state->buffered_task_handle, AIRPLAY_AUDIO_CORE,
+        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  }
+  ESP_LOGI(TAG, "buff_audio: core=%d prio=%d stack=PSRAM+fallback",
+           AIRPLAY_AUDIO_CORE, BUFFERED_AUDIO_TASK_PRIORITY);
   if (task_ret != pdPASS || !state->buffered_task_handle) {
     ESP_LOGE(TAG, "Failed to create buffered audio task");
     close(state->buffered_listen_socket);

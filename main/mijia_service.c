@@ -1,5 +1,6 @@
 #include "mijia_service.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -9,6 +10,7 @@
 #include "esp_mac.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -28,9 +30,18 @@ static const char *TAG = "mijia";
 #define TOPIC_ALERT     "home/alert"
 #define TOPIC_ESP32     "home/status/esp32"
 #define TOPIC_REPLY     "home/agent/reply"
+/* butler 情绪推送：主用 home/agent/emotion（与 home/agent/reply 同族），
+ * 同时订阅几个常见别名以兼容服务端配置。 */
+#define TOPIC_EMOTION        "home/agent/emotion"
+#define TOPIC_EMOTION_ALT1   "home/emotion"
+#define TOPIC_EMOTION_ALT2   "home/mood"
+#define TOPIC_EMOTION_ALT3   "butler/emotion"
 
 #define MIJIA_PAYLOAD_MAX       (16 * 1024)
 #define MIJIA_COMMAND_TIMEOUT_MS (35 * 1000)
+/* MQTT 任务栈/缓冲在 PSRAM 后仍可能遇到瞬时分配失败（例如网络刚起来时
+ * PSRAM 碎片）：启动失败只降级为离线，周期性重试，绝不 abort 整机。 */
+#define MIJIA_MQTT_RETRY_MS     (5 * 1000)
 
 /* R1：MQTT 事件回调跑在 6KB 栈上，sensor 里的设备临时表不能落栈。
  * 32 条留足协议余量，首包时一次性放 PSRAM，进程生命周期内复用。 */
@@ -66,6 +77,8 @@ static volatile bool s_connected;
 static const char *volatile s_host = CONFIG_HMI_CHOBIST_HOST;
 static bool s_client_started;
 static bool s_started;
+static bool s_net_up;
+static int64_t s_next_start_retry_ms;
 static char s_client_id[64];
 static char s_uri[160];
 static home_service_state_t s_last_bridge = HOME_SERVICE_UNKNOWN;
@@ -75,6 +88,16 @@ static bool s_sensor_parsed_failed;
 static int64_t now_ms(void)
 {
     return esp_timer_get_time() / 1000;
+}
+
+static void mqtt_log_mem(const char *stage)
+{
+    ESP_LOGI(TAG, "[mem] %s: internal free=%u largest=%u, PSRAM free=%u largest=%u",
+             stage,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
 }
 
 /* 有界深度预扫描：只统计字符串外的 { / [，超限直接拒绝，避免把深层嵌套
@@ -464,8 +487,40 @@ static void handle_reply(const char *data, int len)
         cJSON_Delete(root);
         return;
     }
+    ESP_LOGI(TAG, "收到 home/agent/reply：user=%s text_len=%u has_url=%d text=\"%.120s\"",
+             user[0] ? user : "(空)", (unsigned)strlen(text),
+             url[0] ? 1 : 0, text);
     /* 只做有界复制并投语音事件队列；HTTP/LVGL/I2S 均不在 MQTT 回调里执行。 */
     voice_ai_on_reply(user, text, url);
+    cJSON_Delete(root);
+}
+
+static void handle_emotion(const char *data, int len)
+{
+    cJSON *root = parse_mijia_object(data, len, "emotion");
+    if (root == NULL) return;
+    const cJSON *j_mood = cJSON_GetObjectItemCaseSensitive(root, "mood");
+    const cJSON *j_val = cJSON_GetObjectItemCaseSensitive(root, "valence");
+    const cJSON *j_ar = cJSON_GetObjectItemCaseSensitive(root, "arousal");
+    if (!cJSON_IsString(j_mood) || j_mood->valuestring == NULL ||
+        j_mood->valuestring[0] == '\0') {
+        ESP_LOGW(TAG, "emotion 缺少合法 mood 字符串，丢弃整条");
+        cJSON_Delete(root);
+        return;
+    }
+    float valence = (cJSON_IsNumber(j_val) && isfinite(j_val->valuedouble))
+                        ? (float)j_val->valuedouble : 0.0f;
+    float arousal = (cJSON_IsNumber(j_ar) && isfinite(j_ar->valuedouble))
+                        ? (float)j_ar->valuedouble : 0.0f;
+    if (valence > 1.0f) valence = 1.0f;
+    if (valence < -1.0f) valence = -1.0f;
+    if (arousal > 1.0f) arousal = 1.0f;
+    if (arousal < -1.0f) arousal = -1.0f;
+    ESP_LOGI(TAG, "收到情绪推送：mood=%s valence=%.2f arousal=%.2f",
+             j_mood->valuestring, (double)valence, (double)arousal);
+    /* 只做有界复制并投意图；语音互斥与延迟应用由 main.c 路由统一处理。 */
+    intent_post2_text(INTENT_MOOD, (int)(valence * 100.0f),
+                      (int)(arousal * 100.0f), j_mood->valuestring);
     cJSON_Delete(root);
 }
 
@@ -485,9 +540,13 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         esp_mqtt_client_subscribe(s_client, TOPIC_RESPONSE, 1);
         esp_mqtt_client_subscribe(s_client, TOPIC_ALERT, 2);
         esp_mqtt_client_subscribe(s_client, TOPIC_REPLY, 1);
+        esp_mqtt_client_subscribe(s_client, TOPIC_EMOTION, 1);
+        esp_mqtt_client_subscribe(s_client, TOPIC_EMOTION_ALT1, 1);
+        esp_mqtt_client_subscribe(s_client, TOPIC_EMOTION_ALT2, 1);
+        esp_mqtt_client_subscribe(s_client, TOPIC_EMOTION_ALT3, 1);
         intent_post(INTENT_MQTT_STATE, 1);
         s_last_bridge = HOME_SERVICE_UNKNOWN;
-        ESP_LOGI(TAG, "MQTT 已连接：重订阅 sensor/status/response/alert/reply");
+        ESP_LOGI(TAG, "MQTT 已连接：重订阅 sensor/status/response/alert/reply/emotion");
         break;
     case MQTT_EVENT_DISCONNECTED:
         s_connected = false;
@@ -522,6 +581,11 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
             handle_alert(evt->data, evt->data_len);
         } else if (topic_eq(evt, TOPIC_REPLY)) {
             handle_reply(evt->data, evt->data_len);
+        } else if (topic_eq(evt, TOPIC_EMOTION) ||
+                   topic_eq(evt, TOPIC_EMOTION_ALT1) ||
+                   topic_eq(evt, TOPIC_EMOTION_ALT2) ||
+                   topic_eq(evt, TOPIC_EMOTION_ALT3)) {
+            handle_emotion(evt->data, evt->data_len);
         }
         break;
     }
@@ -550,6 +614,27 @@ static void pending_timeout_check(void)
     }
 }
 
+static void mqtt_try_start(void)
+{
+    if (s_client == NULL || s_client_started || !s_net_up) return;
+
+    mqtt_log_mem("mqtt start attempt");
+    esp_err_t err = esp_mqtt_client_start(s_client);
+    if (err == ESP_OK) {
+        s_client_started = true;
+        s_next_start_retry_ms = 0;
+        ESP_LOGI(TAG, "Wi-Fi up：MQTT 启动并重订阅");
+        mqtt_log_mem("mqtt started");
+    } else {
+        s_client_started = false;
+        s_next_start_retry_ms = now_ms() + MIJIA_MQTT_RETRY_MS;
+        home_model_set_mqtt(false);
+        ESP_LOGW(TAG, "MQTT 启动失败：%s，%d ms 后重试（降级为离线，UI/本地功能不受影响）",
+                 esp_err_to_name(err), MIJIA_MQTT_RETRY_MS);
+        mqtt_log_mem("mqtt start failed");
+    }
+}
+
 static void service_task(void *arg)
 {
     (void)arg;
@@ -557,6 +642,8 @@ static void service_task(void *arg)
         svc_cmd_t cmd;
         if (xQueueReceive(s_cmd_q, &cmd, pdMS_TO_TICKS(200)) == pdTRUE) {
             if (cmd == SVC_NET_DOWN) {
+                s_net_up = false;
+                s_next_start_retry_ms = 0;
                 s_connected = false;
                 home_model_set_mqtt(false);
                 home_model_set_bridge("offline", NULL);
@@ -567,20 +654,19 @@ static void service_task(void *arg)
                     ESP_LOGW(TAG, "Wi-Fi down：MQTT 停止，pending→unknown");
                 }
             } else if (cmd == SVC_NET_UP) {
-                if (s_client == NULL) continue;
-                if (!s_client_started) {
-                    esp_err_t err = esp_mqtt_client_start(s_client);
-                    if (err == ESP_OK) {
-                        s_client_started = true;
-                        ESP_LOGI(TAG, "Wi-Fi up：MQTT 启动并重订阅");
+                s_net_up = true;
+                if (s_client != NULL) {
+                    if (!s_client_started) {
+                        s_next_start_retry_ms = 0;
+                        mqtt_try_start();
                     } else {
-                        ESP_LOGW(TAG, "MQTT 启动失败：%s，自动重试等待下次 NET_UP",
-                                 esp_err_to_name(err));
+                        esp_mqtt_client_reconnect(s_client);
                     }
-                } else {
-                    esp_mqtt_client_reconnect(s_client);
                 }
             }
+        } else if (s_net_up && !s_client_started && s_client != NULL &&
+                   now_ms() >= s_next_start_retry_ms) {
+            mqtt_try_start();
         }
         pending_timeout_check();
     }
@@ -623,16 +709,29 @@ bool mijia_service_start(void)
         .buffer.size = MIJIA_PAYLOAD_MAX,
         .buffer.out_size = 1024,
     };
+    mqtt_log_mem("mqtt client init");
     s_client = esp_mqtt_client_init(&cfg);
     if (s_client == NULL) {
-        ESP_LOGE(TAG, "MQTT client 初始化失败");
+        ESP_LOGE(TAG, "MQTT client 初始化失败（降级为离线，不阻断开机）");
+        mqtt_log_mem("mqtt client init failed");
         return false;
     }
+    mqtt_log_mem("mqtt client ready");
     esp_mqtt_client_register_event(s_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
 
-    if (xTaskCreatePinnedToCore(service_task, "mijia_svc", 4096, NULL, 3, NULL,
-                                MIJIA_CORE) != pdPASS) {
+    /* MQTT 服务任务只做队列/状态机与 MQTT start/stop，不访问 NVS/Flash，
+     * 栈放 PSRAM 以免再挤占内部 RAM；PSRAM 分配失败时回退内部 RAM。 */
+    BaseType_t task_ok = xTaskCreatePinnedToCoreWithCaps(
+        service_task, "mijia_svc", 4096, NULL, 3, NULL, MIJIA_CORE,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (task_ok != pdPASS) {
+        ESP_LOGW(TAG, "mijia_svc PSRAM 栈创建失败，回退内部 RAM");
+        task_ok = xTaskCreatePinnedToCore(service_task, "mijia_svc", 4096,
+                                          NULL, 3, NULL, MIJIA_CORE);
+    }
+    if (task_ok != pdPASS) {
         ESP_LOGE(TAG, "mijia 服务任务创建失败");
+        mqtt_log_mem("mijia_svc task failed");
         esp_mqtt_client_destroy(s_client);
         s_client = NULL;
         return false;

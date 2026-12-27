@@ -10,9 +10,11 @@
 #include "driver/gpio.h"
 #include "esp_attr.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "audio_receiver.h"
@@ -73,6 +75,7 @@ static SemaphoreHandle_t playback_wake = NULL;
 static SemaphoreHandle_t playback_lock = NULL;
 static EventGroupHandle_t playback_events = NULL;
 static TaskHandle_t playback_task_handle = NULL;
+static bool output_inited = false;
 static volatile int source_rate = 44100;
 static volatile bool resample_reinit_needed = false;
 static volatile audio_channel_mode_t channel_mode = AUDIO_CHANNEL_STEREO;
@@ -115,7 +118,13 @@ void audio_output_get_diag(audio_output_diag_t *out, bool reset_peaks)
   }
 }
 
-/* 所有 AirPlay PCM/静音写统一经过这里，确保超时、错误和阻塞时间不漏计。 */
+/* i2s_channel_write 的参数单位是毫秒（内部自行 pdMS_TO_TICKS），绝不能再传
+ * pdMS_TO_TICKS()：在 CONFIG_FREERTOS_HZ=100 下 pdMS_TO_TICKS(100)=10，会被
+ * 二次换算成 1 tick，导致写超时只有 0~10ms、未写完的 PCM 被丢弃。
+ * 外层循环补齐偶发部分写，避免丢尾帧破坏 PCM 连续性；总上限 200ms 保证停写可确认。 */
+#define I2S_WRITE_TIMEOUT_MS      100U
+#define I2S_WRITE_TOTAL_BUDGET_US 200000LL
+
 static esp_err_t output_write_dma(const void *buf, size_t bytes, size_t *written)
 {
   int64_t started_us = esp_timer_get_time();
@@ -126,9 +135,36 @@ static esp_err_t output_write_dma(const void *buf, size_t bytes, size_t *written
     }
   }
   diag_last_write_us = started_us;
-  *written = 0;
-  esp_err_t err = i2s_channel_write(tx_handle, buf, bytes, written,
-                                    pdMS_TO_TICKS(100));
+
+  size_t total_written = 0;
+  esp_err_t err = ESP_OK;
+  while (total_written < bytes && playback_active) {
+    int64_t remain_us =
+        (started_us + I2S_WRITE_TOTAL_BUDGET_US) - esp_timer_get_time();
+    if (remain_us <= 0) {
+      err = ESP_ERR_TIMEOUT;
+      break;
+    }
+    uint32_t timeout_ms = (uint32_t)((remain_us + 999) / 1000);
+    if (timeout_ms > I2S_WRITE_TIMEOUT_MS) {
+      timeout_ms = I2S_WRITE_TIMEOUT_MS;
+    }
+    size_t chunk_written = 0;
+    esp_err_t werr = i2s_channel_write(
+        tx_handle, (const uint8_t *)buf + total_written,
+        bytes - total_written, &chunk_written, timeout_ms);
+    total_written += chunk_written;
+    if (werr != ESP_OK) {
+      err = werr;
+      break;
+    }
+    if (chunk_written == 0) {
+      err = ESP_ERR_TIMEOUT;
+      break;
+    }
+  }
+
+  *written = total_written;
   uint32_t elapsed_us = (uint32_t)(esp_timer_get_time() - started_us);
   if (elapsed_us > diag_max_write_block_us) {
     diag_max_write_block_us = elapsed_us;
@@ -141,6 +177,20 @@ static esp_err_t output_write_dma(const void *buf, size_t bytes, size_t *written
     }
   }
   return err;
+}
+
+static int fade_in_frames_remaining;
+
+/* 起播/flush 后的短淡入（8ms），消除 DMA 重开或首帧非零采样直接输出的爆音。 */
+static void apply_fade_in(int16_t *buf, size_t frames)
+{
+  for (size_t i = 0; i < frames && fade_in_frames_remaining > 0; i++) {
+    int32_t gain_num = FRAME_SAMPLES - fade_in_frames_remaining + 1;
+    buf[2 * i] = (int16_t)(((int32_t)buf[2 * i] * gain_num) / FRAME_SAMPLES);
+    buf[2 * i + 1] =
+        (int16_t)(((int32_t)buf[2 * i + 1] * gain_num) / FRAME_SAMPLES);
+    fade_in_frames_remaining--;
+  }
 }
 
 /* disable/enable 会清 TX DMA；先 mute 并等一个 descriptor，避免从任意波形
@@ -210,6 +260,7 @@ static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiv
     /* 启动不能清接收缓冲：兜底会话由首个音频包触发，此时锚点和 PCM
      * 已经建立；清掉后 buffered 流可能没有下一次锚点而永久无声。 */
     flush_requested = false;
+    fade_in_frames_remaining = FRAME_SAMPLES;
     diag_frames_read = 0;
     diag_bytes_written = 0;
     diag_zero_reads = 0;
@@ -441,16 +492,25 @@ static void apply_channel_mode(int16_t *buf, size_t frames) {
 }
 
 static void playback_task(void *arg) {
-  int16_t *pcm = malloc((size_t)(FRAME_SAMPLES + 1) * 2 * sizeof(int16_t));
-  int16_t *silence = calloc((size_t)FRAME_SAMPLES * 2, sizeof(int16_t));
-  int16_t *resample_buf = malloc(MAX_RESAMPLE_FRAMES * 2 * sizeof(int16_t));
+  int16_t *pcm = heap_caps_malloc((size_t)(FRAME_SAMPLES + 1) * 2 * sizeof(int16_t),
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!pcm) pcm = heap_caps_malloc((size_t)(FRAME_SAMPLES + 1) * 2 * sizeof(int16_t),
+                                   MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  int16_t *silence = heap_caps_calloc((size_t)FRAME_SAMPLES * 2, sizeof(int16_t),
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!silence) silence = heap_caps_calloc((size_t)FRAME_SAMPLES * 2, sizeof(int16_t),
+                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  int16_t *resample_buf = heap_caps_malloc(MAX_RESAMPLE_FRAMES * 2 * sizeof(int16_t),
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!resample_buf) resample_buf = heap_caps_malloc(MAX_RESAMPLE_FRAMES * 2 * sizeof(int16_t),
+                                                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!pcm || !silence || !resample_buf) {
     ESP_LOGE(TAG, "Failed to allocate buffers");
-    free(pcm);
-    free(silence);
+    heap_caps_free(pcm);
+    heap_caps_free(silence);
     playback_task_handle = NULL;
-    free(resample_buf);
-    vTaskDelete(NULL);
+    heap_caps_free(resample_buf);
+    vTaskDeleteWithCaps(NULL);
     return;
   }
 
@@ -479,6 +539,7 @@ static void playback_task(void *arg) {
     }
     if (flush_requested) {
       flush_requested = false;
+      fade_in_frames_remaining = FRAME_SAMPLES;
       audio_resample_reset();
       esp_err_t err = output_dma_reset("flush");
       output_cursor_reset();
@@ -508,6 +569,7 @@ static void playback_task(void *arg) {
       }
       apply_volume(play_buf, play_samples * 2);
       apply_channel_mode(play_buf, play_samples);
+      apply_fade_in(play_buf, play_samples);
       led_audio_feed(play_buf, play_samples);
       esp_err_t werr = output_write_dma(play_buf,
                                         play_samples * 2 * sizeof(int16_t),
@@ -525,7 +587,7 @@ static void playback_task(void *arg) {
                    (unsigned)play_samples, (unsigned)written, (void *)tx_handle);
         }
       } else {
-        /* 超时会丢当前块的未写部分；保留首条错误日志，后续由 audioq 汇总。 */
+        /* 仅在预算耗尽或通道关闭仍失败时走到这里；保留首条错误日志。 */
         if (diag_write_errors <= 3) {
           ESP_LOGE(TAG, "i2s write failed: %s (%d), samples=%u",
                    esp_err_to_name(werr), werr, (unsigned)play_samples);
@@ -548,13 +610,17 @@ static void playback_task(void *arg) {
     }
   }
 
-  free(pcm);
-  free(silence);
+  heap_caps_free(pcm);
+  heap_caps_free(silence);
+  heap_caps_free(resample_buf);
   playback_task_handle = NULL;
-  vTaskDelete(NULL);
+  vTaskDeleteWithCaps(NULL);
 }
 
 esp_err_t audio_output_init(void) {
+  if (output_inited) {
+    return ESP_OK;
+  }
   uint8_t saved_mode;
   if (settings_get_channel_mode(&saved_mode) == ESP_OK &&
       saved_mode <= AUDIO_CHANNEL_MONO) {
@@ -602,12 +668,13 @@ esp_err_t audio_output_init(void) {
 
   audio_resample_init(44100, OUTPUT_RATE, 2);
 
+  output_inited = true;
   return ESP_OK;
 }
 
-void audio_output_start(void) {
+esp_err_t audio_output_start(void) {
   if (playback_task_handle != NULL) {
-    return; // already running
+    return ESP_OK; // already running
   }
   playback_running = true;
   // The DMA has been free-running (A2DP, or plain silence) since the last
@@ -627,12 +694,33 @@ void audio_output_start(void) {
   if (playback_events == NULL) {
     playback_events = xEventGroupCreate();
   }
-  xTaskCreatePinnedToCore(playback_task, "audio_play", 4096, NULL,
-                          AUDIO_PLAYBACK_TASK_PRIORITY, &playback_task_handle,
-                          PLAYBACK_CORE);
+  if (playback_wake == NULL || playback_lock == NULL || playback_events == NULL) {
+    playback_running = false;
+    ESP_LOGE(TAG, "playback sync objects allocation failed");
+    return ESP_ERR_NO_MEM;
+  }
+  TaskHandle_t handle = NULL;
+  /* 音频播放任务栈与 4KB 工作缓冲全部放 PSRAM，内部 RAM 只留 TCB；
+   * PSRAM 分配失败时回退内部 RAM（不改变原有功能）。 */
+  BaseType_t task_ok = xTaskCreatePinnedToCoreWithCaps(
+      playback_task, "audio_play", 4096, NULL, AUDIO_PLAYBACK_TASK_PRIORITY,
+      &handle, PLAYBACK_CORE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (task_ok != pdPASS || handle == NULL) {
+    ESP_LOGW(TAG, "audio_play PSRAM 栈创建失败，回退内部 RAM");
+    task_ok = xTaskCreatePinnedToCoreWithCaps(
+        playback_task, "audio_play", 4096, NULL, AUDIO_PLAYBACK_TASK_PRIORITY,
+        &handle, PLAYBACK_CORE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  }
+  if (task_ok != pdPASS || handle == NULL) {
+    playback_running = false;
+    ESP_LOGE(TAG, "audio_play task creation failed (PSRAM+internal fallback exhausted)");
+    return ESP_ERR_NO_MEM;
+  }
+  playback_task_handle = handle;
   ESP_LOGI(TAG, "audio_play: core=%d prio=%d (must outrank every audio source)",
            PLAYBACK_CORE, AUDIO_PLAYBACK_TASK_PRIORITY);
-  ESP_LOGI(TAG, "playback task created (idle until session begins)");
+  ESP_LOGI(TAG, "playback task created (stack=PSRAM+fallback, idle until session begins)");
+  return ESP_OK;
 }
 
 void audio_output_stop(void) {

@@ -11,6 +11,7 @@
 #include "als_algorithm.h"
 #include "als_camera.h"
 #include "auto_als.h"
+#include "psram_task.h"
 #include "ui_intent.h"
 
 static const char *TAG = "auto_als";
@@ -465,10 +466,10 @@ esp_err_t auto_als_start(void)
         return ESP_ERR_NO_MEM;
     }
 
-    BaseType_t ok = xTaskCreatePinnedToCore(auto_als_task, "auto_als",
-                                            AUTO_ALS_TASK_STACK, NULL,
-                                            AUTO_ALS_TASK_PRIO, &s_task,
-                                            AUTO_ALS_CORE);
+    BaseType_t ok = hmi_task_create_psram(auto_als_task, "auto_als",
+                                          AUTO_ALS_TASK_STACK, NULL,
+                                          AUTO_ALS_TASK_PRIO, &s_task,
+                                          AUTO_ALS_CORE);
     if (ok != pdPASS) {
         vQueueDelete(s_queue);
         s_queue = NULL;

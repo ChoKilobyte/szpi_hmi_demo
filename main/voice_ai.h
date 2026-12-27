@@ -35,6 +35,8 @@ bool voice_ai_start(void);
 
 /* mainTask 路由入口（非阻塞投命令）。 */
 void voice_ai_ptt(void);
+/* 供常驻唤醒任务判断互斥：非 IDLE（录音/思考/下载/说话/准备）或持有音频输出时为 false。 */
+bool voice_ai_is_idle(void);
 void voice_ai_on_net(bool up);
 void voice_ai_on_mqtt(bool up);
 void voice_ai_alert_begin(void);

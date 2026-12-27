@@ -313,6 +313,42 @@ esp_err_t audio_out_voice_mic_enable(bool enable)
     return ret;
 }
 
+esp_err_t audio_out_wake_mic_set_active(bool active)
+{
+    if (s_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool busy = s_airplay_active || s_airplay_stop_pending || s_voice_active || s_alert_override;
+    esp_err_t ret = ESP_OK;
+    if (active) {
+        if (busy) {
+            ret = ESP_ERR_INVALID_STATE;
+        } else {
+            ret = bsp_codec_mic_enable(true, LOCAL_RATE_HZ);
+        }
+    } else if (!s_airplay_active && !s_voice_active && !s_alert_override) {
+        ret = bsp_codec_mic_enable(false, LOCAL_RATE_HZ);
+    }
+    xSemaphoreGive(s_lock);
+    return ret;
+}
+
+esp_err_t audio_out_wake_mic_read(int16_t *raw4ch, int len_bytes)
+{
+    if (s_lock == NULL || raw4ch == NULL || len_bytes <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_airplay_active || s_airplay_stop_pending || s_voice_active || s_alert_override) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t ret = bsp_get_feed_data(true, raw4ch, len_bytes);
+    xSemaphoreGive(s_lock);
+    return ret;
+}
+
 esp_err_t audio_out_voice_prepare_play(uint32_t sample_rate, uint32_t bits,
                                        uint8_t channels)
 {

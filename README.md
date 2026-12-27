@@ -33,11 +33,14 @@ idf.py build
 
 已打补丁的文件头有 `LOCAL PATCH 勿覆盖` 横幅；重复执行 `patch` 时若提示已应用，不要反向套补丁。补丁只修改 `esp_lvgl_port.c`，其余组件文件保持注册中心版本。
 
-### esp_cam_sensor 2.7.0 本地补丁（DVP GPIO ISR 只安装一次）
+### esp_cam_sensor 2.7.0 本地补丁（DVP GPIO ISR 只安装一次 + DVP DMA 缓冲迁移 PSRAM）
 
 `patches/espressif__esp_cam_sensor_2.7.0_dvp_isr_once.patch` 让 DVP 控制器创建时不再重复调用
 `gpio_install_isr_service()`：应用在 `boot_key_init()` 安装一次 GPIO ISR service，并通过
-`hmi_gpio_isr_service_ready()` 告知驱动；驱动自身也保留静态一次安装兜底。组件重装后套用：
+`hmi_gpio_isr_service_ready()` 告知驱动；驱动自身也保留静态一次安装兜底。同时把
+`CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE` 的 DVP DMA 弹跳缓冲从内部 RAM 迁到 PSRAM
+（`MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA`，S3 的 AHB GDMA 支持访问 PSRAM，并配合 64B 对齐与
+Cache WriteBack/Invalidate），内部 RAM 不足时保留回退内部 RAM 的兜底。组件重装后套用：
 
 ```bash
 cd managed_components/espressif__esp_cam_sensor

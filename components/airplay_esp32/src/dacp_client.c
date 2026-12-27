@@ -19,6 +19,7 @@
 #include "mdns.h"
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 
@@ -235,9 +236,19 @@ void dacp_init(void) {
   }
   s_mutex = xSemaphoreCreateMutex();
   s_cmd_queue = xQueueCreate(CMD_QUEUE_LEN, CMD_PATH_MAX);
-  xTaskCreatePinnedToCore(dacp_worker_task, "dacp_wk", WORKER_STACK, NULL, 4,
-                          &s_worker_handle, AIRPLAY_AUDIO_CORE);
-  AIRPLAY_TASK_LOG("dacp_wk", AIRPLAY_AUDIO_CORE, 4);
+  if (xTaskCreatePinnedToCoreWithCaps(
+          dacp_worker_task, "dacp_wk", WORKER_STACK, NULL, 4, &s_worker_handle,
+          AIRPLAY_AUDIO_CORE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
+    ESP_LOGI(TAG, "dacp_wk: core=%d prio=4 stack=PSRAM", AIRPLAY_AUDIO_CORE);
+  } else if (xTaskCreatePinnedToCoreWithCaps(
+                 dacp_worker_task, "dacp_wk", WORKER_STACK, NULL, 4,
+                 &s_worker_handle, AIRPLAY_AUDIO_CORE,
+                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) == pdPASS) {
+    ESP_LOGI(TAG, "dacp_wk: core=%d prio=4 stack=internal fallback", AIRPLAY_AUDIO_CORE);
+  } else {
+    s_worker_handle = NULL;
+    ESP_LOGW(TAG, "dacp_wk 任务创建失败（DACP 降级，不重启）");
+  }
   s_initialized = true;
   ESP_LOGI(TAG, "DACP client initialized");
 }

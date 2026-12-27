@@ -210,6 +210,15 @@ void audio_receiver_set_anchor_time(uint64_t clock_id, uint64_t network_time_ns,
                                     uint32_t rtp_time);
 
 /**
+ * Periodic RTP timing/sync packet anchor (0x54 NTP sync, 0x57 PTP sync).
+ * Establishes an anchor when none is valid, but uses hysteresis/debounce once
+ * playout is running so periodic sync packets never keep resetting playout.
+ */
+void audio_receiver_set_sync_anchor_time(uint64_t clock_id,
+                                         uint64_t network_time_ns,
+                                         uint32_t rtp_time);
+
+/**
  * Enable or pause playout scheduling.
  */
 void audio_receiver_set_playing(bool playing);

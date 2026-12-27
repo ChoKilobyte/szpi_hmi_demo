@@ -165,10 +165,11 @@ static void headroom_probe_task(void *arg)
 /* 分段内存日志：定位内部 RAM 被谁吃掉（只打印，不分配） */
 static void log_mem_step(const char *step)
 {
-    ESP_LOGI(TAG, "[mem] %-16s internal=%u B (largest %u B) PSRAM=%u B", step,
+    ESP_LOGI(TAG, "[mem] %-16s internal=%u B (largest %u B) PSRAM=%u B (largest %u B)", step,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
 }
 
 /* 与各任务实际栈保持一致（rtsp_client / event_port / audio_recv / ctrl_recv）：
@@ -443,18 +444,48 @@ esp_err_t airplay_esp32_init(const airplay_config_t *cfg)
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_ERROR_CHECK(settings_init());
-    ESP_ERROR_CHECK(playback_control_init());
+    esp_err_t err = settings_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "settings_init 失败：%s", esp_err_to_name(err));
+        return err;
+    }
+    err = playback_control_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "playback_control_init 失败：%s", esp_err_to_name(err));
+        return err;
+    }
     led_init();   /* 本板无状态灯带，垫片为空实现 */
     rtsp_events_register(on_rtsp_event, NULL);
 
-    /* 栈深度按真机高水位+余量设定：sess 走会话生命周期+codec重配+日志，链最深 */
-    xTaskCreatePinnedToCore(session_task, "airplay_sess", 6144, NULL, 5, NULL,
-                            AIRPLAY_AUDIO_CORE);
-    xTaskCreatePinnedToCore(monitor_task, "airplay_mon", 4096, NULL, 4, NULL,
-                            AIRPLAY_AUDIO_CORE);
-    AIRPLAY_TASK_LOG("airplay_sess", AIRPLAY_AUDIO_CORE, 5);
-    AIRPLAY_TASK_LOG("airplay_mon", AIRPLAY_AUDIO_CORE, 4);
+    /* 栈深度按真机高水位+余量设定：sess 走会话生命周期+codec重配+日志，链最深。
+     * 这两个任务只做 I2C/codec/统计/日志，不访问 NVS/Flash，栈放 PSRAM 节省
+     * 10KB 内部 RAM；分配失败回退内部 RAM，仍失败则 AirPlay 整体降级不重启。 */
+    TaskHandle_t sess_h = NULL, mon_h = NULL;
+    if (xTaskCreatePinnedToCoreWithCaps(
+            session_task, "airplay_sess", 6144, NULL, 5, &sess_h,
+            AIRPLAY_AUDIO_CORE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(
+                session_task, "airplay_sess", 6144, NULL, 5, &sess_h,
+                AIRPLAY_AUDIO_CORE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGE(TAG, "airplay_sess 任务创建失败（AirPlay 降级不可用）");
+            return ESP_ERR_NO_MEM;
+        }
+        ESP_LOGW(TAG, "airplay_sess PSRAM 栈失败，已回退内部 RAM");
+    }
+    if (xTaskCreatePinnedToCoreWithCaps(
+            monitor_task, "airplay_mon", 4096, NULL, 4, &mon_h,
+            AIRPLAY_AUDIO_CORE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(
+                monitor_task, "airplay_mon", 4096, NULL, 4, &mon_h,
+                AIRPLAY_AUDIO_CORE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGE(TAG, "airplay_mon 任务创建失败（AirPlay 降级不可用）");
+            if (sess_h) vTaskDeleteWithCaps(sess_h);
+            return ESP_ERR_NO_MEM;
+        }
+        ESP_LOGW(TAG, "airplay_mon PSRAM 栈失败，已回退内部 RAM");
+    }
+    ESP_LOGI("tasks", "airplay_sess: core=%d prio=5 stack=PSRAM+fallback", AIRPLAY_AUDIO_CORE);
+    ESP_LOGI("tasks", "airplay_mon: core=%d prio=4 stack=PSRAM+fallback", AIRPLAY_AUDIO_CORE);
 
     s_inited = true;
     ESP_LOGI(TAG, "AirPlay 组件已初始化（设备名走 settings/NVS）");
@@ -477,19 +508,43 @@ esp_err_t airplay_esp32_start(void)
         return err;
     }
     log_mem_step("ptp");
-    ESP_ERROR_CHECK(hap_init());
+    err = hap_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "hap_init 失败：%s", esp_err_to_name(err));
+        return err;
+    }
     log_mem_step("hap");
-    ESP_ERROR_CHECK(audio_receiver_init());
+    err = audio_receiver_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "audio_receiver_init 失败：%s", esp_err_to_name(err));
+        return err;
+    }
     log_mem_step("receiver_init");
-    ESP_ERROR_CHECK(audio_output_init());
+    err = audio_output_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "audio_output_init 失败：%s", esp_err_to_name(err));
+        return err;
+    }
     log_mem_step("output_init");
     /* 播放任务常驻创建（空闲不写 DMA）：保证音频一到就能立刻出声，
      * 不再依赖"会话事件先于音频到达"的时序。 */
-    audio_output_start();
+    err = audio_output_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "audio_output_start 失败：%s", esp_err_to_name(err));
+        return err;
+    }
     log_mem_step("output_task");
-    mdns_airplay_init();
+    err = mdns_airplay_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "mdns_airplay_init 失败：%s", esp_err_to_name(err));
+        return err;
+    }
     log_mem_step("mdns");
-    ESP_ERROR_CHECK(rtsp_server_start());
+    err = rtsp_server_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "rtsp_server_start 失败：%s", esp_err_to_name(err));
+        return err;
+    }
     log_mem_step("rtsp");
 
     playback_control_set_source(PLAYBACK_SOURCE_AIRPLAY);

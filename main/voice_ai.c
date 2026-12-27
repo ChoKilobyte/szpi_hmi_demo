@@ -29,6 +29,7 @@
 #include "audio_visual.h"
 #include "esp32_s3_szp.h"
 #include "mijia_service.h"
+#include "psram_task.h"
 #include "tone_gen.h"
 #include "ui_intent.h"
 #include "wifi_net.h"
@@ -207,7 +208,7 @@ static opus_slot_t *s_slots;
 static TaskHandle_t s_session_task;
 static TaskHandle_t s_capture_task;
 
-static voice_phase_t s_phase = PH_IDLE;
+static volatile voice_phase_t s_phase = PH_IDLE;
 static uint32_t s_gen;
 static uint32_t s_counters[8];      /* 诊断：VAD无语音/最短/队列溢出/迟到/重复/URL拒绝/超限/格式拒绝 */
 enum {
@@ -234,6 +235,7 @@ static bool s_manual_end;
 static bool s_airplay_resume_wanted;
 static int64_t s_airplay_resume_try_ms;
 static uint32_t s_session_sent_frames;
+static uint32_t s_session_sent_bytes;
 static bool s_stt_end_sent;
 static bool s_pending_restart;
 static bool s_quarantine;
@@ -262,6 +264,7 @@ static int64_t s_last_reply_ms;
 static esp_transport_handle_t s_ws;
 static esp_transport_handle_t s_ws_parent;
 static bool s_ws_connected;
+static bool s_voice_ready;      /* 初始化全部完成前，禁止发起任何 WS 连接 */
 static int s_ws_backoff_ms = 1000;
 static int64_t s_ws_next_try_ms;
 static int64_t s_ws_last_bg_log_ms;
@@ -388,7 +391,10 @@ bool voice_ai_tts_url_valid(const char *url)
 /*---------------- MQTT reply 入口 ----------------*/
 void voice_ai_on_reply(const char *user, const char *text, const char *tts_url)
 {
-    if (s_reply_q == NULL) return;
+    if (s_reply_q == NULL) {
+        ESP_LOGW(TAG, "reply 入口未就绪（voice_ai_start 未成功），丢弃");
+        return;
+    }
     voice_reply_t r;
     memset(&r, 0, sizeof(r));
     copy_utf8(r.user, sizeof(r.user), user);
@@ -408,12 +414,35 @@ void voice_ai_on_reply(const char *user, const char *text, const char *tts_url)
     }
     r.recv_ms = now_ms();
     r.session_id = s_accept_gen;
+    ESP_LOGI(TAG, "收到 MQTT reply：user=%s text_len=%u has_url=%d rejected=%d sid=%u",
+             r.user[0] ? r.user : "(空)", (unsigned)strlen(r.text),
+             r.url[0] ? 1 : 0, r.url_rejected ? 1 : 0, (unsigned)r.session_id);
     if (xQueueSend(s_reply_q, &r, 0) != pdTRUE) {
         ESP_LOGW(TAG, "reply 队列满，丢弃");
     }
 }
 
 /*---------------- WS 连接管理 ----------------*/
+/* 配置来源只有 Kconfig：CONFIG_HMI_CHOBIST_HOST / CONFIG_HMI_VOICE_WS_PORT。
+ * 任一缺失、为空、端口非法或初始化未完成时一律不发起连接，避免把 NULL/空
+ * host 或未初始化的传输句柄交给 esp_transport_connect。 */
+static bool ws_config_valid(void)
+{
+#if !CONFIG_HMI_VOICE_ENABLED
+    return false;
+#else
+    const char *host = CONFIG_HMI_CHOBIST_HOST;
+    const int port = VOICE_WS_PORT;
+    if (host == NULL || host[0] == '\0') {
+        return false;
+    }
+    if (port <= 0 || port > 65535) {
+        return false;
+    }
+    return true;
+#endif
+}
+
 static void ws_close_handle(void)
 {
     if (s_ws) {
@@ -449,8 +478,21 @@ static bool ws_send_hello(void)
 
 static bool ws_open_and_hello(int timeout_ms)
 {
+    if (!s_voice_ready || !ws_config_valid()) {
+        return false;
+    }
+    const char *host = CONFIG_HMI_CHOBIST_HOST;
+    if (host == NULL || host[0] == '\0') {
+        return false;
+    }
+    if (timeout_ms <= 0) {
+        timeout_ms = 1;
+    }
     ws_close_handle();
-    if (CONFIG_HMI_CHOBIST_HOST[0] == '\0') return false;
+    /* butler :8888 是明文 WebSocket 服务，父传输必须是 plain TCP：
+     * esp_transport_tcp_init() 设置 cfg.is_plain_tcp=true，最终走
+     * esp_tls_plain_tcp_connect()，不做 TLS 握手。禁止改成
+     * esp_transport_ssl_init()/TLS，否则会把明文 WS 当 wss 连接。 */
     s_ws_parent = esp_transport_tcp_init();
     if (s_ws_parent == NULL) return false;
     s_ws = esp_transport_ws_init(s_ws_parent);
@@ -461,11 +503,11 @@ static bool ws_open_and_hello(int timeout_ms)
     }
     esp_transport_ws_set_path(s_ws, VOICE_WS_PATH);
     esp_transport_ws_set_user_agent(s_ws, "xiaoan-esp32s3");
-    int ret = esp_transport_connect(s_ws, CONFIG_HMI_CHOBIST_HOST, VOICE_WS_PORT,
+    int ret = esp_transport_connect(s_ws, host, VOICE_WS_PORT,
                                     timeout_ms);
     if (ret < 0) {
-        ESP_LOGD(TAG, "WS 连接 %s:%d 失败（ret=%d）", CONFIG_HMI_CHOBIST_HOST,
-                 VOICE_WS_PORT, ret);
+        ESP_LOGW(TAG, "WS 连接 %s:%d%s 失败（ret=%d, timeout=%dms）", host,
+                 VOICE_WS_PORT, VOICE_WS_PATH, ret, timeout_ms);
         ws_close_handle();
         return false;
     }
@@ -478,7 +520,7 @@ static bool ws_open_and_hello(int timeout_ms)
     s_ws_next_try_ms = 0;
     s_ws_had_connected = true;
     ESP_LOGI(TAG, "WS 已连接 %s:%d/ws 并发送 hello（不等待不存在的 ack）",
-             CONFIG_HMI_CHOBIST_HOST, VOICE_WS_PORT);
+             host, VOICE_WS_PORT);
     return true;
 }
 
@@ -487,12 +529,17 @@ static bool ws_ensure_for_session(void)
 {
     if (s_ws && s_ws_connected) {
         if (ws_send_hello()) {
+            ESP_LOGI(TAG, "会话复用已有 WS 连接 %s:%d%s 并补发 hello",
+                     CONFIG_HMI_CHOBIST_HOST, VOICE_WS_PORT, VOICE_WS_PATH);
             return true;
         }
         ESP_LOGW(TAG, "WS 空闲连接已失效，重建连接");
         ws_close_handle();
     }
     int64_t deadline = now_ms() + VOICE_WS_CONNECT_MS;
+    ESP_LOGI(TAG, "会话建立 WS 连接 %s:%d%s（预算 %d ms）",
+             CONFIG_HMI_CHOBIST_HOST, VOICE_WS_PORT, VOICE_WS_PATH,
+             VOICE_WS_CONNECT_MS);
     for (int attempt = 0; attempt < 2; attempt++) {
         int64_t remain = deadline - now_ms();
         if (remain <= 0) break;
@@ -528,10 +575,14 @@ static bool ws_send_binary_slot(uint8_t idx)
     if (!s_slots || idx >= VOICE_OPUS_SLOTS) return false;
     if (!s_ws || !s_ws_connected) return false;
     opus_slot_t *slot = &s_slots[idx];
-    int n = esp_transport_write(s_ws, (const char *)slot->data, slot->len,
-                                VOICE_WS_SEND_MS);
+    /* 显式 BINARY|FIN 帧：与 butler 的 WS read(Binary) + BP3 解析对齐。 */
+    int n = esp_transport_ws_send_raw(
+        s_ws,
+        (ws_transport_opcodes_t)(WS_TRANSPORT_OPCODES_BINARY | WS_TRANSPORT_OPCODES_FIN),
+        (const char *)slot->data, slot->len, VOICE_WS_SEND_MS);
     if (n != slot->len) {
-        ESP_LOGW(TAG, "WS 音频帧发送失败：ret=%d len=%u", n, (unsigned)slot->len);
+        ESP_LOGW(TAG, "WS 音频帧发送失败：ret=%d len=%u connected=%d",
+                 n, (unsigned)slot->len, s_ws_connected ? 1 : 0);
         ws_close_handle();
         return false;
     }
@@ -541,7 +592,7 @@ static bool ws_send_binary_slot(uint8_t idx)
 /* 空闲后台退避重连：只在 IDLE，不恢复旧会话、不重放旧音频。 */
 static void ws_idle_reconnect_step(void)
 {
-    if (CONFIG_HMI_CHOBIST_HOST[0] == '\0') return;
+    if (!s_voice_ready || !ws_config_valid()) return;
     if (!wifi_net_is_connected()) return;
     if (s_ws_connected) return;
     int64_t now = now_ms();
@@ -746,6 +797,7 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
     bool speech_started = false;
     int64_t last_speech_ms = now_ms();
     int64_t cap_start_ms = now_ms();
+    bool stack_hwm_1s_logged = false;
 
     while (end_reason == 0) {
         if (s_cap_stop || gen != s_cap_active_gen) {
@@ -870,6 +922,12 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
 
         /* 3) 端点检测：3s 无语音 / 5s 上限 / 800ms hangover（VAD 可关）。 */
         int64_t now = now_ms();
+        if (!stack_hwm_1s_logged && now - cap_start_ms >= 1000) {
+            stack_hwm_1s_logged = true;
+            ESP_LOGI(TAG, "[stack] 录音 1s HWM：voice_cap=%u B voice_sess=%u B",
+                     (unsigned)uxTaskGetStackHighWaterMark(NULL),
+                     s_session_task ? (unsigned)uxTaskGetStackHighWaterMark(s_session_task) : 0u);
+        }
         if (CONFIG_HMI_VOICE_VAD_ENABLE && !speech_started &&
             now - cap_start_ms >= VOICE_NO_SPEECH_MS) {
             end_reason = CAP_END_NO_SPEECH;
@@ -982,6 +1040,8 @@ static void capture_task(void *arg)
     }
     ESP_LOGI(TAG, "capture_task 启动：raw=%p mono=%p opus_out=%p（core=%d prio=6）",
              raw, mono, opus_out, VOICE_CORE_AUDIO);
+    ESP_LOGI(TAG, "[stack] voice_cap 启动 HWM=%u B（栈 32768 B）",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL));
     for (;;) {
         cap_start_t start;
         if (xQueueReceive(s_cap_cmd_q, &start, portMAX_DELAY) != pdTRUE) continue;
@@ -1063,10 +1123,9 @@ static bool wav_parse_strict(const uint8_t *buf, size_t len, wav_info_t *out)
     if (memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) return false;
     uint32_t riff_size = (uint32_t)buf[4] | ((uint32_t)buf[5] << 8) |
                          ((uint32_t)buf[6] << 16) | ((uint32_t)buf[7] << 24);
-    /* riff_size 不包含前 8 字节；先防溢出，再要求与文件长度严格一致。 */
+    /* riff_size 不包含前 8 字节；允许 RIFF 末尾附带额外标签字节，但不越界解析。 */
     if (riff_size < 4 || (size_t)riff_size > len - 8) return false;
     size_t riff_end = (size_t)riff_size + 8;
-    if (riff_end != len) return false;
 
     bool fmt_ok = false, data_ok = false;
     wav_info_t info;
@@ -1150,6 +1209,7 @@ static dl_result_t tts_download(const char *url, int64_t deadline_ms,
             .timeout_ms = 1500,
             .disable_auto_redirect = true,
             .buffer_size = 1024,
+            .buffer_size_tx = 512,
         };
         esp_http_client_handle_t client = esp_http_client_init(&cfg);
         if (client == NULL) {
@@ -1210,6 +1270,10 @@ static dl_result_t tts_download(const char *url, int64_t deadline_ms,
         total = 0;
         bool attempt_failed = false;
         bool done = false;
+        int64_t last_dl_log_ms = now_ms();
+        size_t last_dl_log_bytes = 0;
+        ESP_LOGI(TAG, "TTS HTTP GET 开始：url=%s content_len=%lld status=%d",
+                 url, (long long)content_len, status);
         while (!done) {
             voice_cancel_reason_t cr = (voice_cancel_reason_t)busy_poll_cancel(true);
             if (cr != VOICE_CANCEL_NONE) {
@@ -1245,6 +1309,16 @@ static dl_result_t tts_download(const char *url, int64_t deadline_ms,
             int r = esp_http_client_read(client, (char *)buf + total, want);
             if (r > 0) {
                 total += (size_t)r;
+                int64_t now = now_ms();
+                if (total - last_dl_log_bytes >= 16384 ||
+                    now - last_dl_log_ms >= 500) {
+                    ESP_LOGI(TAG, "TTS 下载进度：%u/%lld B（%d%%）",
+                             (unsigned)total, (long long)content_len,
+                             content_len > 0
+                                 ? (int)((int64_t)total * 100 / content_len) : -1);
+                    last_dl_log_bytes = total;
+                    last_dl_log_ms = now;
+                }
                 continue;
             }
             if (r == 0) {
@@ -1371,7 +1445,11 @@ static play_result_t voice_play_wav(const wav_info_t *winfo,
                                    MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     int16_t *staging = heap_caps_malloc(VOICE_STAGING_BYTES,
-                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (staging == NULL) {
+        staging = heap_caps_malloc(VOICE_STAGING_BYTES,
+                                   MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
     if (dec_out == NULL || staging == NULL) {
         ESP_LOGE(TAG, "TTS 解码/播放缓冲分配失败");
         if (dec_out) heap_caps_free(dec_out);
@@ -1393,6 +1471,9 @@ static play_result_t voice_play_wav(const wav_info_t *winfo,
         heap_caps_free(staging);
         return PLAY_ERR_FORMAT;
     }
+    ESP_LOGI(TAG, "WAV decoder 打开成功：准备解码 %u B -> I2S（%uHz/%uch）",
+             (unsigned)s_tts_len, (unsigned)winfo->sample_rate,
+             (unsigned)winfo->channels);
 
     play_result_t result = PLAY_ERR_FORMAT;
     size_t pos = 0;
@@ -1501,6 +1582,8 @@ static play_result_t voice_play_wav(const wav_info_t *winfo,
                     }
                     ESP_LOGI(TAG, "play_start gen=%u pcm=%uHz/16bit/%uch",
                              (unsigned)s_gen, (unsigned)rate, (unsigned)ch);
+                    ESP_LOGI(TAG, "I2S 播放开始 gen=%u（TTS %u B，立体声双声道输出）",
+                             (unsigned)s_gen, (unsigned)s_tts_len);
                 }
                 if (out_frame.decoded_size % (2u * ch) != 0) {
                     ESP_LOGW(TAG, "解码输出非 PCM16 对齐：%u B ch=%u",
@@ -1698,6 +1781,8 @@ static bool prepare_wait_canceled(uint32_t wait_ms)
         while (cmd_pop(&c)) {
             switch (c) {
             case VCMD_PTT:
+                /* 准备阶段再次 PTT：结束当前准备并在主循环立刻开启新会话。 */
+                s_pending_restart = true;
                 return true;
             case VCMD_NET_DOWN:
                 set_force_cancel(VOICE_CANCEL_NET);
@@ -1740,6 +1825,7 @@ static void run_capture_phase(void)
     s_phase = PH_CAPTURE;
     s_capture_start_ms = now_ms();
     s_session_sent_frames = 0;
+    s_session_sent_bytes = 0;
     s_stt_end_sent = false;
     s_accept_gen = 0;
     s_manual_end = false;
@@ -1757,8 +1843,9 @@ static void run_capture_phase(void)
         session_teardown(true, false);
         return;
     }
-    ESP_LOGI(TAG, "capture_start gen=%u mic_slot=%d", (unsigned)s_gen,
-             CONFIG_HMI_VOICE_MIC_SLOT);
+    ESP_LOGI(TAG, "采集开始 capture_start gen=%u mic_slot=%d ws_connected=%d",
+             (unsigned)s_gen, CONFIG_HMI_VOICE_MIC_SLOT,
+             (s_ws && s_ws_connected) ? 1 : 0);
 
     bool cap_done = false;
     bool cap_normal = false;
@@ -1766,6 +1853,8 @@ static void run_capture_phase(void)
     memset(&done, 0, sizeof(done));
     bool ws_failed = false;
     int64_t last_rx = now_ms();
+    int64_t last_upload_log_ms = last_rx;
+    uint32_t last_upload_log_frames = 0;
 
     while (!cap_done) {
         uint8_t forced = pop_force_cancel();
@@ -1778,6 +1867,8 @@ static void run_capture_phase(void)
         while (cmd_pop(&c)) {
             switch (c) {
             case VCMD_PTT:
+                ESP_LOGI(TAG, "再次 PTT -> 结束录音 gen=%u（已上传 %u 帧）",
+                         (unsigned)s_gen, (unsigned)s_session_sent_frames);
                 s_manual_end = true;
                 s_cap_stop = true;
                 break;
@@ -1822,11 +1913,25 @@ static void run_capture_phase(void)
         uint8_t idx;
         if (xQueueReceive(s_ready_q, &idx, 0) == pdTRUE) {
             last_rx = now_ms();
+            uint16_t wire_len = s_slots[idx].len;
             if (!ws_send_binary_slot(idx)) {
                 ws_failed = true;
                 break;
             }
             s_session_sent_frames++;
+            s_session_sent_bytes += wire_len;
+            int64_t now = now_ms();
+            if (s_session_sent_frames == 1 ||
+                ((s_session_sent_frames % 10) == 0 &&
+                 (s_session_sent_frames - last_upload_log_frames >= 10 ||
+                  now - last_upload_log_ms >= 1000))) {
+                ESP_LOGI(TAG, "上传进度 gen=%u frames=%u wire_bytes=%u elapsed_ms=%lld",
+                         (unsigned)s_gen, (unsigned)s_session_sent_frames,
+                         (unsigned)s_session_sent_bytes,
+                         (long long)(now - s_capture_start_ms));
+                last_upload_log_frames = s_session_sent_frames;
+                last_upload_log_ms = now;
+            }
             xQueueSend(s_free_q, &idx, 0);
             continue;
         }
@@ -1876,6 +1981,7 @@ static void run_capture_phase(void)
                 return;
             }
             s_session_sent_frames++;
+            s_session_sent_bytes += s_slots[idx].len;
             xQueueSend(s_free_q, &idx, 0);
         }
         uint8_t forced = pop_force_cancel();
@@ -1960,8 +2066,10 @@ static void run_capture_phase(void)
     s_accept_gen = s_gen;
     s_phase = PH_WAIT_REPLY;
     emit_state(UI_STATE_THINKING);
-    ESP_LOGI(TAG, "stt_end gen=%u frames=%u bytes=%u record_ms=%lld（等待 reply 60s）",
-             (unsigned)s_gen, (unsigned)s_session_sent_frames, (unsigned)done.bytes,
+    ESP_LOGI(TAG, "上传完成 -> stt_end gen=%u frames=%u wire_bytes=%u opus_bytes=%u "
+             "record_ms=%lld（等待 reply 60s）",
+             (unsigned)s_gen, (unsigned)s_session_sent_frames,
+             (unsigned)s_session_sent_bytes, (unsigned)done.bytes,
              (long long)(s_stt_end_ms - s_capture_start_ms));
 }
 
@@ -2064,9 +2172,11 @@ static void wait_reply_and_play(void)
     copy_utf8(s_session_url, sizeof(s_session_url), reply.url);
     s_session_has_text = s_session_text[0] != '\0';
     s_session_has_url = s_session_url[0] != '\0';
-    ESP_LOGI(TAG, "reply gen=%u rtt_ms=%lld text_len=%u has_url=%d",
+    ESP_LOGI(TAG, "STT/回复结果 reply gen=%u rtt_ms=%lld user=%s text_len=%u has_url=%d text=\"%.120s\" url=%s",
              (unsigned)s_gen, (long long)(s_reply_ms - s_stt_end_ms),
-             (unsigned)strlen(s_session_text), s_session_has_url ? 1 : 0);
+             reply.user[0] ? reply.user : "(空)",
+             (unsigned)strlen(s_session_text), s_session_has_url ? 1 : 0,
+             s_session_text, s_session_has_url ? s_session_url : "(无)");
 
     /* 文本先到先显示；文本-only 至少保留 4s，有 URL 则保持到播放结束。 */
     if (s_session_has_text) {
@@ -2091,6 +2201,8 @@ static void wait_reply_and_play(void)
     int64_t dl_deadline = now_ms() + VOICE_TTS_DEADLINE_MS;
     voice_cancel_reason_t cancel = VOICE_CANCEL_NONE;
     int http_status = 0;
+    ESP_LOGI(TAG, "TTS 下载开始 gen=%u url=%s deadline_ms=%d",
+             (unsigned)s_gen, s_session_url, VOICE_TTS_DEADLINE_MS);
     dl_result_t dl = tts_download(s_session_url, dl_deadline, &cancel, &http_status);
     if (dl == DL_CANCEL) {
         if (cancel == VOICE_CANCEL_RESTART) {
@@ -2174,18 +2286,28 @@ static void wait_reply_and_play(void)
 
 static bool session_prepare_and_start(void)
 {
-    if (!CONFIG_HMI_VOICE_ENABLED || CONFIG_HMI_CHOBIST_HOST[0] == '\0') {
+    if (!s_voice_ready || !ws_config_valid()) {
+        ESP_LOGW(TAG, "PTT 被拒绝：语音未就绪/配置为空（ready=%d host=%s port=%d）",
+                 s_voice_ready ? 1 : 0,
+                 CONFIG_HMI_CHOBIST_HOST[0] ? CONFIG_HMI_CHOBIST_HOST : "(空)",
+                 VOICE_WS_PORT);
         emit_failed("语音服务未配置");
         return false;
     }
-    if (s_alert_phase) return false;
+    if (s_alert_phase) {
+        ESP_LOGI(TAG, "PTT 忽略：告警播报占用中");
+        return false;
+    }
     if (s_audio_suppressed) {
+        ESP_LOGI(TAG, "PTT 被拒绝：屏幕朝下静音中");
         emit_failed("已静音");
         return false;
     }
     int64_t now = now_ms();
     if (s_quarantine) {
         if (now < s_quarantine_until_ms) {
+            ESP_LOGI(TAG, "PTT 被拒绝：未决回复隔离期剩余 %lld ms",
+                     (long long)(s_quarantine_until_ms - now));
             emit_toast("正在等待回复结束，请稍后再试");
             return false;
         }
@@ -2193,10 +2315,12 @@ static bool session_prepare_and_start(void)
         ESP_LOGI(TAG, "未决回复隔离期到期解除");
     }
     if (!wifi_net_is_connected()) {
+        ESP_LOGW(TAG, "PTT 被拒绝：Wi-Fi 未连接");
         emit_failed("网络离线，语音不可用");
         return false;
     }
     if (!mijia_service_is_connected()) {
+        ESP_LOGW(TAG, "PTT 被拒绝：MQTT 未连接（home/agent/reply 通道不可用）");
         emit_failed("语音服务连接失败");
         return false;
     }
@@ -2248,19 +2372,23 @@ static bool session_prepare_and_start(void)
     }
 
     if (audio_out_voice_acquire() != ESP_OK) {
+        ESP_LOGW(TAG, "PTT 被拒绝：audio_out_voice_acquire 失败（AirPlay/告警/设备忙）");
         emit_failed("音频设备忙");
         session_teardown(true, false);
         return false;
     }
     tone_play(TONE_DING);
     if (prepare_wait_canceled(VOICE_DING_WAIT_MS)) {
-        ESP_LOGI(TAG, "准备阶段被取消/再次 PTT");
+        ESP_LOGI(TAG, "准备阶段被取消/再次 PTT（pending_restart=%d）",
+                 s_pending_restart ? 1 : 0);
         (void)pop_force_cancel();
         session_teardown(true, false);
         return false;
     }
 
     if (!ws_ensure_for_session()) {
+        ESP_LOGW(TAG, "PTT 失败：WS %s:%d%s 连接/hello 失败",
+                 CONFIG_HMI_CHOBIST_HOST, VOICE_WS_PORT, VOICE_WS_PATH);
         emit_failed("语音服务连接失败");
         session_teardown(true, false);
         return false;
@@ -2271,6 +2399,7 @@ static bool session_prepare_and_start(void)
         return false;
     }
     if (audio_out_voice_mic_enable(true) != ESP_OK) {
+        ESP_LOGW(TAG, "PTT 失败：开启录音口失败");
         emit_failed("录音失败");
         session_teardown(true, false);
         return false;
@@ -2335,6 +2464,8 @@ static void process_idle_replies(void)
 static void voice_session_task(void *arg)
 {
     (void)arg;
+    ESP_LOGI(TAG, "[stack] voice_sess 启动 HWM=%u B（栈 32768 B）",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL));
     for (;;) {
         if (s_phase != PH_IDLE) {
             run_session();
@@ -2347,6 +2478,8 @@ static void voice_session_task(void *arg)
         while (cmd_pop(&c)) {
             switch (c) {
             case VCMD_PTT:
+                ESP_LOGI(TAG, "IDLE 收到 VCMD_PTT（phase=IDLE pending_restart=%d）",
+                         s_pending_restart ? 1 : 0);
                 if (!s_pending_restart) {
                     started = true;
                 }
@@ -2400,8 +2533,22 @@ static void voice_session_task(void *arg)
 }
 
 /*---------------- 对外入口 ----------------*/
+bool voice_ai_is_idle(void)
+{
+    return s_phase == PH_IDLE && !s_capture_running && !audio_out_voice_active();
+}
+
 void voice_ai_ptt(void)
 {
+    ESP_LOGI(TAG, "voice_ai_ptt：投递 VCMD_PTT（phase=%d ready=%d wifi=%d mqtt=%d）",
+             (int)s_phase, s_voice_ready ? 1 : 0,
+             wifi_net_is_connected() ? 1 : 0,
+             mijia_service_is_connected() ? 1 : 0);
+    if (s_cmd_q == NULL || !s_voice_ready) {
+        ESP_LOGE(TAG, "voice_ai_ptt 丢弃：voice_ai 未就绪（q=%p ready=%d）",
+                 (void *)s_cmd_q, s_voice_ready ? 1 : 0);
+        return;
+    }
     cmd_push(VCMD_PTT);
 }
 
@@ -2450,6 +2597,14 @@ void voice_ai_on_flip(bool down)
 bool voice_ai_start(void)
 {
     if (s_session_task != NULL) return true;
+    s_voice_ready = false;
+    if (!ws_config_valid()) {
+        ESP_LOGW(TAG, "语音配置无效：CONFIG_HMI_VOICE_ENABLED=%d host='%s' ws_port=%d"
+                 "（PTT 会被拒绝，检查 menuconfig/Kconfig）",
+                 CONFIG_HMI_VOICE_ENABLED,
+                 CONFIG_HMI_CHOBIST_HOST[0] ? CONFIG_HMI_CHOBIST_HOST : "(空)",
+                 VOICE_WS_PORT);
+    }
 
     esp_audio_err_t aer = esp_audio_dec_register_default();
     if (aer != ESP_AUDIO_ERR_OK) {
@@ -2477,23 +2632,30 @@ bool voice_ai_start(void)
     }
     queues_reset();
 
-    BaseType_t ok = xTaskCreatePinnedToCore(voice_session_task, "voice_sess",
-                                            7168, NULL, 4, &s_session_task,
-                                            VOICE_CORE_AUDIO);
+    BaseType_t ok = hmi_task_create_psram(voice_session_task, "voice_sess",
+                                          32768, NULL, 4, &s_session_task,
+                                          VOICE_CORE_AUDIO);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "voice_sess 任务创建失败");
         s_session_task = NULL;
         return false;
     }
-    ok = xTaskCreatePinnedToCore(capture_task, "voice_cap", 4096, NULL, 6,
-                                 &s_capture_task, VOICE_CORE_AUDIO);
+    ok = hmi_task_create_psram(capture_task, "voice_cap", 32768, NULL, 6,
+                               &s_capture_task, VOICE_CORE_AUDIO);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "voice_cap 任务创建失败");
+        s_voice_ready = false;
+        if (s_session_task != NULL) {
+            vTaskDelete(s_session_task);
+            s_session_task = NULL;
+        }
         return false;
     }
+    /* 队列、槽位和两个任务均就绪后才允许后台 WS 重连/会话连接。 */
+    s_voice_ready = true;
     ESP_LOGI(TAG, "voice_ai 启动：host=%s ws_port=%d mic_slot=%d vad=%d "
              "（WS /ws + BP3/Opus 上传，MQTT reply，WAV 下载）",
-             CONFIG_HMI_CHOBIST_HOST[0] ? CONFIG_HMI_CHOBIST_HOST : "(未配置)",
+             ws_config_valid() ? CONFIG_HMI_CHOBIST_HOST : "(未配置)",
              VOICE_WS_PORT, CONFIG_HMI_VOICE_MIC_SLOT,
              CONFIG_HMI_VOICE_VAD_ENABLE ? 1 : 0);
     ESP_LOGI(TAG, "[mem] voice init: internal=%u B (largest %u B) PSRAM=%u B",

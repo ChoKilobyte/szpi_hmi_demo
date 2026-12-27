@@ -29,6 +29,8 @@
 #include "ui_qh_lvtext.h"
 #include "ui_qh_pages.h"
 #include "ui_theme.h"
+#include "ota_ui.h"
+#include "ota_manager.h"
 
 static const char *TAG = "hd_home";
 
@@ -201,6 +203,11 @@ static pet_group_t s_pet_group = PET_GROUP_IDLE;
 static int s_pet_frame;
 static uint32_t s_pet_frame_ms;
 static uint32_t s_force_jump_until;
+static uint32_t s_mood_until;
+static pet_group_t s_mood_group = PET_GROUP_IDLE;
+static uint16_t s_mood_interval_ms;
+static uint8_t s_mood_dim;
+static bool s_mood_active_last;
 static uint32_t s_pet_glance_until;
 static int s_pet_glance_dir;
 static int s_pet_press_pm = 1000;
@@ -457,32 +464,29 @@ static void draw_text_ellipsis(const ui_font_t *font, const char *text, int x, i
 
 static const ui_pet_frame_t *pet_group_frames(pet_group_t group, int *count, int *interval_ms)
 {
+    int pet_group_id = UI_PET_GROUP_IDLE;
     switch (group) {
     case PET_GROUP_WAITING:
-        *count = UI_PET_WAITING_COUNT;
-        *interval_ms = 125;
-        return ui_pet_waiting;
     case PET_GROUP_RUNNING:
-        /* DSH-07 资源未到：running→waiting 的临时降级。 */
-        *count = UI_PET_WAITING_COUNT;
-        *interval_ms = 100;
-        return ui_pet_waiting;
+        pet_group_id = UI_PET_GROUP_WAITING;
+        break;
+    case PET_GROUP_JUMPING:
+        pet_group_id = UI_PET_GROUP_JUMPING;
+        break;
     case PET_GROUP_WAVING:
     case PET_GROUP_FAILED:
-        /* waving→idle、failed→idle+压暗 的临时降级。 */
-        *count = UI_PET_IDLE_COUNT;
-        *interval_ms = 125;
-        return ui_pet_idle;
-    case PET_GROUP_JUMPING:
-        *count = UI_PET_JUMPING_COUNT;
-        *interval_ms = 83;
-        return ui_pet_jumping;
     case PET_GROUP_IDLE:
     default:
-        *count = UI_PET_IDLE_COUNT;
-        *interval_ms = 125;
-        return ui_pet_idle;
+        pet_group_id = UI_PET_GROUP_IDLE;
+        break;
     }
+    return ui_pet_frames_group(pet_group_id, count, interval_ms);
+}
+
+static bool mood_anim_active(uint32_t now)
+{
+    return s_mood_until != 0 && tick_elapsed(now, s_mood_until) < 0 &&
+           s_state == UI_STATE_IDLE;
 }
 
 static int pet_total_pm(uint32_t now)
@@ -503,6 +507,20 @@ static int pet_total_pm(uint32_t now)
         }
     }
     return breath * s_pet_press_pm / 1000;
+}
+
+/* 宠物资源缺失/损坏时的静态占位：不依赖 LittleFS/P4I，始终可画。 */
+static void draw_pet_placeholder(int x, int y, int w, int h)
+{
+    int r = w / 4;
+    if (r < 4) r = 4;
+    s3_hd_blend_round_rect(&s_c, x, y, w, h, r, 126, 159, 203, 22);
+    s3_hd_blend_ellipse(&s_c, x + w / 2, y + h * 34 / 100,
+                        w * 24 / 100, h * 20 / 100, 126, 159, 203, 70);
+    s3_hd_blend_round_rect(&s_c, x + w * 30 / 100, y + h * 52 / 100,
+                           w * 40 / 100, h * 34 / 100, w / 10, 126, 159, 203, 55);
+    s3_hd_blend_round_rect(&s_c, x + w / 2 - w / 8, y + h * 28 / 100,
+                           w / 4, h * 3 / 100, 2, 255, 255, 255, 40);
 }
 
 static void draw_pet(uint32_t now)
@@ -529,7 +547,10 @@ static void draw_pet(uint32_t now)
         s_pet_frame = 0;
     }
     const ui_pet_frame_t *frame = &frames[s_pet_frame];
-    if (s_pet_decoded_data != frame->data) {
+    if (!frame->data) {
+        s_pet_decoded_ok = false;
+        s_pet_decoded_data = NULL;
+    } else if (s_pet_decoded_data != frame->data) {
         s_pet_decoded_ok =
             s3_hd_p4i_info(frame->data, frame->size, &s_pet_info) &&
             s3_hd_p4i_decode(frame->data, frame->size, s_pet_idx, PET_IDX_BYTES);
@@ -539,14 +560,18 @@ static void draw_pet(uint32_t now)
         s3_hd_draw_p4i_prepared(&s_c, &s_pet_info, s_pet_idx, x, y, w, h);
     } else {
         static bool logged;
+        draw_pet_placeholder(x, y, w, h);
         if (!logged) {
-            ESP_LOGW(TAG, "pet frame decode failed");
+            ESP_LOGW(TAG, "pet frame unavailable/corrupt, using static placeholder (group=%d)",
+                     (int)s_pet_group);
             logged = true;
         }
     }
     if (!s_online || s_state == UI_STATE_ALERT || s_pet_group == PET_GROUP_FAILED) {
         uint8_t dim = (s_pet_group == PET_GROUP_FAILED) ? 78 : 48;
         s3_hd_blend_rect(&s_c, x, y, w, h, 0, 0, 0, dim);
+    } else if (mood_anim_active(now) && s_mood_dim > 0) {
+        s3_hd_blend_rect(&s_c, x, y, w, h, 0, 0, 0, s_mood_dim);
     }
 }
 
@@ -1063,6 +1088,9 @@ static void draw_detail(void)
     }
     qh_card(&s_c, 8, y, SCR_W - 16, DETAIL_H + 12, 18, true, true);
     draw_text(&ui_font_18_black, "状态详情", 24, y + 12, COL_DARK, 255);
+    s3_hd_fill_round_rect(&s_c, 198, y + 10, 102, 30, 12, QH_BLUE_MIST);
+    qh_stroke_round(&s_c, 198, y + 10, 102, 30, 12, QH_BLUE, 90);
+    draw_text_center(&ui_font_8_medium, "检查更新", 249, y + 19, QH_BLUE_DEEP, 255);
     qh_text_dynamic(&s_c, "心情：被摸摸和陪伴会上升", 24, y + 44, 280, COL_SECOND, 255, 12);
     qh_text_dynamic(&s_c, "精力：休息后会慢慢恢复", 24, y + 66, 280, COL_SECOND, 255, 12);
     qh_text_dynamic(&s_c, "饱食：记得按时投喂小安", 24, y + 88, 280, COL_SECOND, 255, 12);
@@ -1809,7 +1837,12 @@ static void touch_cb(lv_event_t *e)
 
     if (code == LV_EVENT_RELEASED) {
         if (s_detail_open) {
-            close_detail();
+            if (point_in_rect(p.x, p.y, 196, s_detail_y + 8, 110, 36)) {
+                close_detail();
+                ota_ui_open();
+            } else {
+                close_detail();
+            }
             return;
         }
         if (!s_pressed) {
@@ -1891,22 +1924,25 @@ static void touch_cb(lv_event_t *e)
 
 static pet_group_t desired_group(uint32_t now)
 {
-    /* §7.2 优先级：ALERT failed > 本次失败 failed > happy jumping >
-     * LISTENING/THINKING/SPEAKING > 离线 idle+压暗 > idle。 */
+    /* §7.2 优先级：ALERT failed > 本次失败 failed > LISTENING/THINKING/SPEAKING >
+     * happy jumping > 服务端心情覆盖组 > 离线 idle+压暗 > idle。 */
     if (s_state == UI_STATE_ALERT) {
         return PET_GROUP_FAILED;
     }
     if (s_pet_fail_until && tick_elapsed(now, s_pet_fail_until) < 0) {
         return PET_GROUP_FAILED;
     }
-    if (s_force_jump_until && tick_elapsed(now, s_force_jump_until) < 0) {
-        return PET_GROUP_JUMPING;
-    }
     switch (s_state) {
     case UI_STATE_LISTENING: return PET_GROUP_WAITING;
     case UI_STATE_THINKING:  return PET_GROUP_RUNNING;
     case UI_STATE_SPEAKING:  return PET_GROUP_WAVING;
     default: break;
+    }
+    if (s_force_jump_until && tick_elapsed(now, s_force_jump_until) < 0) {
+        return PET_GROUP_JUMPING;
+    }
+    if (mood_anim_active(now)) {
+        return s_mood_group;
     }
     if (!s_online) {
         return PET_GROUP_IDLE;
@@ -2000,6 +2036,11 @@ static void tick_cb(lv_timer_t *timer)
     if (!s_ready || s_display_off) {
         return;
     }
+    /* OTA 面板在顶层常驻刷新：冻结底层自绘帧缓冲，避免全屏脏区抢刷新
+     * 带宽导致面板闪动/掉帧；关闭面板后下一 tick 自动恢复。 */
+    if (ota_ui_is_open()) {
+        return;
+    }
     uint32_t now = lv_tick_get();
 
     if (tick_elapsed(now, s_clock_check_ms) >= 1000) {
@@ -2062,6 +2103,11 @@ static void tick_cb(lv_timer_t *timer)
     }
 
     bool pet_dirty = false;
+    bool mood_active = mood_anim_active(now);
+    if (mood_active != s_mood_active_last) {
+        s_mood_active_last = mood_active;
+        pet_dirty = true;
+    }
     pet_group_t group = desired_group(now);
     if (group != s_pet_group) {
         s_pet_group = group;
@@ -2069,20 +2115,26 @@ static void tick_cb(lv_timer_t *timer)
         s_pet_frame_ms = now;
         pet_dirty = true;
     }
-    int count;
-    int interval;
-    (void)pet_group_frames(s_pet_group, &count, &interval);
-    if (s_pet_frame >= count) {
-        s_pet_frame = count - 1;
-    }
-    if (tick_elapsed(now, s_pet_frame_ms) >= interval) {
-        if (s_pet_frame + 1 < count) {
-            s_pet_frame++;
-        } else if (s_pet_group != PET_GROUP_JUMPING) {
-            s_pet_frame = 0;
+    if (!ota_manager_is_quiescing()) {
+        int count;
+        int interval;
+        (void)pet_group_frames(s_pet_group, &count, &interval);
+        if (mood_active && s_mood_interval_ms > 0) {
+            interval = s_mood_interval_ms;
         }
-        s_pet_frame_ms = now;
-        pet_dirty = true;
+        if (s_pet_frame >= count) {
+            s_pet_frame = count - 1;
+        }
+        if (tick_elapsed(now, s_pet_frame_ms) >= interval) {
+            if (s_pet_frame + 1 < count) {
+                s_pet_frame++;
+            } else if (s_pet_group != PET_GROUP_JUMPING ||
+                       (mood_active && s_mood_group == PET_GROUP_JUMPING)) {
+                s_pet_frame = 0;
+            }
+            s_pet_frame_ms = now;
+            pet_dirty = true;
+        }
     }
 
     int pm = pet_total_pm(now);
@@ -2385,13 +2437,49 @@ void ui_hd_home_set_levels(int mic_rms, int output_rms)
 
 void ui_hd_home_set_emotion(const char *emotion)
 {
-    if (!s_ready || emotion == NULL) {
+    if (!s_ready || emotion == NULL || emotion[0] == '\0') {
         return;
     }
-    if (strstr(emotion, "happy") || strstr(emotion, "开心")) {
-        s_force_jump_until = lv_tick_get() + 5 * 83 + 40;
-        set_bubble("好开心");
+    if (s_state != UI_STATE_IDLE) {
+        ESP_LOGI(TAG, "state=%d 非 IDLE，情绪动画延后/忽略：%s", (int)s_state, emotion);
+        return;
     }
+    uint32_t now = lv_tick_get();
+    uint32_t hold_ms = 8000;
+    char bubble[64];
+    snprintf(bubble, sizeof(bubble), "心情：%.40s", emotion);
+
+    if (strstr(emotion, "开心") || strstr(emotion, "happy") ||
+        strstr(emotion, "laughing")) {
+        s_mood_group = PET_GROUP_JUMPING;
+        s_mood_interval_ms = 0;
+        s_mood_dim = 0;
+    } else if (strstr(emotion, "思考") || strstr(emotion, "thinking")) {
+        s_mood_group = PET_GROUP_RUNNING;   /* 复用 waiting 帧组表现思考活动 */
+        s_mood_interval_ms = 0;
+        s_mood_dim = 0;
+    } else if (strstr(emotion, "疲惫") || strstr(emotion, "低落") ||
+               strstr(emotion, "sleepy") || strstr(emotion, "sad")) {
+        s_mood_group = PET_GROUP_IDLE;
+        s_mood_interval_ms = 320;           /* 安静/低活动：慢帧 + 轻压暗 */
+        s_mood_dim = 36;
+    } else {
+        /* 平静 / relaxed / neutral 及未识别标签：常规 idle */
+        s_mood_group = PET_GROUP_IDLE;
+        s_mood_interval_ms = 0;
+        s_mood_dim = 0;
+        if (strstr(emotion, "平静") || strstr(emotion, "relaxed") ||
+            strstr(emotion, "neutral")) {
+            hold_ms = 10000;
+        }
+    }
+    s_mood_until = now + hold_ms;
+    s_pet_frame = 0;
+    s_pet_frame_ms = now;
+    set_bubble_ms(bubble, 4000);
+    redraw_region(HERO_DIRTY_X, HERO_DIRTY_Y, HERO_DIRTY_W, HERO_DIRTY_H);
+    ESP_LOGI(TAG, "应用服务端心情：%s group=%d hold=%ums", emotion,
+             (int)s_mood_group, (unsigned)hold_ms);
 }
 
 void ui_hd_home_set_subtitle(const char *text)

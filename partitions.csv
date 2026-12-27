@@ -1,5 +1,11 @@
-# Name,   Type, SubType, Offset,  Size, Flags
-# Note: if you have increased the bootloader size, make sure to update the offsets to avoid overlap
-nvs,      data, nvs,     0x9000,  0x6000,
-phy_init, data, phy,     ,        0x1000,
-factory,  app,  factory, ,        10M,
+# Name,   Type, SubType, Offset,   Size,     Flags
+# OTA 双槽布局（《架构_OTA空中升级.md》§4.1，16 MiB 精确到 0x1000000）：
+#   ota_0 0x10000..0x610000  ota_1 0x610000..0xC10000
+#   otadata 0xC10000(0x2000) assets(LittleFS) 0xC12000..0x1000000
+# NVS/PHY 地址与容量保持与旧表一致，迁移时不丢配置。
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xF000,   0x1000,
+ota_0,    app,  ota_0,   0x10000,  0x600000,
+ota_1,    app,  ota_1,   0x610000, 0x600000,
+otadata,  data, ota,     0xC10000, 0x2000,
+assets,   data, littlefs,0xC12000, 0x3EE000,

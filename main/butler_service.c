@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 
 #include "home_model.h"
+#include "psram_task.h"
 #include "wifi_net.h"
 
 static const char *TAG = "butler";
@@ -244,8 +245,8 @@ bool butler_service_start(void)
         ESP_LOGW(TAG, "未配置 HMI_CHOBIST_HOST：butler 服务不启动，卡 0 显示时间/环境未知");
         return false;
     }
-    BaseType_t ok = xTaskCreatePinnedToCore(butler_task, "butler_svc", 6144, NULL, 2,
-                                            NULL, BUTLER_CORE);
+    BaseType_t ok = hmi_task_create_psram(butler_task, "butler_svc", 6144, NULL, 2,
+                                          NULL, BUTLER_CORE);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "butler 任务创建失败");
         return false;

@@ -87,7 +87,7 @@ static uint8_t *grow_buffer(uint8_t *old_buf, size_t old_size, size_t new_size,
   uint8_t *new_buf =
       heap_caps_malloc(new_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!new_buf) {
-    new_buf = malloc(new_size);
+    new_buf = heap_caps_malloc(new_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   }
   if (!new_buf) {
     return NULL;
@@ -95,7 +95,7 @@ static uint8_t *grow_buffer(uint8_t *old_buf, size_t old_size, size_t new_size,
   if (old_buf && data_len > 0) {
     memcpy(new_buf, old_buf, data_len);
   }
-  free(old_buf);
+  heap_caps_free(old_buf);
   return new_buf;
 }
 
@@ -178,7 +178,10 @@ static void client_task(void *pvParameters) {
 
   // Allocate buffer
   size_t buf_capacity = RTSP_BUFFER_INITIAL;
-  uint8_t *buffer = malloc(buf_capacity);
+  uint8_t *buffer = heap_caps_malloc(buf_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!buffer) {
+    buffer = heap_caps_malloc(buf_capacity, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  }
   if (!buffer) {
     ESP_LOGE(TAG, "Failed to allocate buffer");
     rtsp_conn_free(conn);
@@ -265,7 +268,7 @@ static void client_task(void *pvParameters) {
 
 cleanup:
   ESP_LOGI(TAG, "Client slot %d disconnected", slot_idx);
-  free(buffer);
+  heap_caps_free(buffer);
   close(slot->socket);
   slot->socket = -1;
 
@@ -416,7 +419,7 @@ static void server_task(void *pvParameters) {
   if (server_socket < 0) {
     ESP_LOGE(TAG, "Failed to create socket: %d", errno);
     server_task_handle = NULL;
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
     return;
   }
 
@@ -434,7 +437,7 @@ static void server_task(void *pvParameters) {
     close(server_socket);
     server_socket = -1;
     server_task_handle = NULL;
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
     return;
   }
 
@@ -443,7 +446,7 @@ static void server_task(void *pvParameters) {
     close(server_socket);
     server_socket = -1;
     server_task_handle = NULL;
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
     return;
   }
 
@@ -525,7 +528,7 @@ static void server_task(void *pvParameters) {
   }
 
   server_task_handle = NULL;
-  vTaskDelete(NULL);
+  vTaskDeleteWithCaps(NULL);
 }
 
 static bool rtsp_server_wait_for_task_stopped(int timeout_ticks) {
@@ -547,10 +550,19 @@ esp_err_t rtsp_server_start(void) {
     }
   }
 
-  BaseType_t task_ret =
-      xTaskCreatePinnedToCore(server_task, "rtsp_server", SERVER_STACK_SIZE, NULL, 5,
-                              &server_task_handle, AIRPLAY_AUDIO_CORE);
-  AIRPLAY_TASK_LOG("rtsp_server", AIRPLAY_AUDIO_CORE, 5);
+  BaseType_t task_ret = xTaskCreatePinnedToCoreWithCaps(
+      server_task, "rtsp_server", SERVER_STACK_SIZE, NULL, 5,
+      &server_task_handle, AIRPLAY_AUDIO_CORE,
+      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (task_ret != pdPASS || server_task_handle == NULL) {
+    ESP_LOGW(TAG, "rtsp_server PSRAM 栈创建失败，回退内部 RAM");
+    task_ret = xTaskCreatePinnedToCoreWithCaps(
+        server_task, "rtsp_server", SERVER_STACK_SIZE, NULL, 5,
+        &server_task_handle, AIRPLAY_AUDIO_CORE,
+        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  }
+  ESP_LOGI("tasks", "rtsp_server: core=%d prio=5 stack=PSRAM+fallback",
+           AIRPLAY_AUDIO_CORE);
   if (task_ret != pdPASS || server_task_handle == NULL) {
     return ESP_FAIL;
   }

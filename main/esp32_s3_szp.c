@@ -346,7 +346,7 @@ esp_err_t bsp_display_new(void)
         .lcd_cmd_bits = LCD_CMD_BITS,
         .lcd_param_bits = LCD_PARAM_BITS,
         .spi_mode = 2,
-        /* 每个 flush 块（12 行 × 320 × 2B = 7.5KB）远小于 bus 的 max_transfer_sz，
+        /* 每个 flush 块（6 行 × 320 × 2B = 3.84KB）远小于 bus 的 max_transfer_sz，
          * 因此一次 flush 只产生 1 个 SPI 事务；队列深度 20 是给「双缓冲 + 连续整页
          * 重绘」留足回收余量，避免 tx_param 等待 inflight 时被误判为事务池耗尽。 */
         .trans_queue_depth = 20,
@@ -411,9 +411,9 @@ static lv_disp_t *bsp_display_lcd_init(void)
         /* 画缓冲必须放内部 DMA 内存：放 PSRAM 时 SPI DMA 要从 PSRAM 取数，
          * AirPlay 抖动缓冲/解码一忙就 `spi_master: DMA TX underflow`，传输失败后
          * flush 完成回调不再触发，LVGL 会死等 → 整个 UI 卡死（实测复现）。
-         * 12 行 × 320 × 2B × 2 缓冲 = 15.4KB 内部 RAM。
-         * 为什么从「20 行 × 双缓冲（25.6KB）」缩到 12 行：内部 RAM 只剩十几 KB 时
-         * AirPlay 的 audio_recv（12KB 栈）建不起来，AM 报"无法选取 AirPlay 装置"。
+         * 6 行 × 320 × 2B × 2 缓冲 = 7.68KB 内部 RAM（原 12 行 15.36KB）。
+         * 为什么从「12 行 × 双缓冲（15.36KB）」缩到 6 行：真机内部 RAM 最紧时
+         * 只剩 3.6KB（largest 1KB），audio_play / MQTT / DVP 任务全部 NO_MEM。
          * 仍保留双缓冲（一块送屏时另一块继续画）+ 内部 DMA 内存
          * （不回到 PSRAM DMA 那个卡死根因）。 */
         .buffer_size = BSP_LCD_H_RES * BSP_LCD_DRAW_BUF_HEIGHT,   // LVGL缓存大小
@@ -565,8 +565,9 @@ void bsp_lvgl_start(void)
 
     /* 初始化液晶屏 并添加LVGL接口 */
     disp = bsp_display_lcd_init();
-    ESP_LOGI(TAG, "LVGL draw buffers: %d lines x %d px, double-buffered, internal DMA RAM",
-             BSP_LCD_DRAW_BUF_HEIGHT, BSP_LCD_H_RES);
+    ESP_LOGI(TAG, "LVGL draw buffers: %d lines x %d px, double-buffered, internal DMA RAM (%u B total)",
+             BSP_LCD_DRAW_BUF_HEIGHT, BSP_LCD_H_RES,
+             (unsigned)(BSP_LCD_H_RES * BSP_LCD_DRAW_BUF_HEIGHT * 2 * 2));
     ESP_LOGI(TAG, "LCD SPI: %d MHz, flush chunk %d B, trans_queue_depth 20, max_transfer %d B",
              BSP_LCD_PIXEL_CLOCK_HZ / 1000000,
              BSP_LCD_H_RES * BSP_LCD_DRAW_BUF_HEIGHT * 2,

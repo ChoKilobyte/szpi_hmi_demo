@@ -454,7 +454,7 @@ static void control_receiver_task(void *pvParameters) {
         uint64_t ntp_frac = nctoh32(packet + 12);
         uint64_t network_time_ns =
             (ntp_secs * 1000000000ULL) + ((ntp_frac * 1000000000ULL) >> 32);
-        audio_receiver_set_anchor_time(0, network_time_ns, rtp_timestamp);
+        audio_receiver_set_sync_anchor_time(0, network_time_ns, rtp_timestamp);
       }
       break;
 
@@ -468,7 +468,7 @@ static void control_receiver_task(void *pvParameters) {
         uint64_t network_time_ns = nctoh64(packet + 8);
         uint64_t clock_id = nctoh64(packet + 20);
 
-        audio_receiver_set_anchor_time(clock_id, network_time_ns, frame_1);
+        audio_receiver_set_sync_anchor_time(clock_id, network_time_ns, frame_1);
       }
       break;
 
@@ -528,9 +528,18 @@ static esp_err_t realtime_start(audio_stream_t *stream, uint16_t port) {
   }
 
   uint16_t bound_port = port;
+  /* UDP 实际排队上限取 min(SO_RCVBUF 字节预算, UDP_RECVMBOX_SIZE 包数 mbox)。
+   * mbox 上限 64 包（约 512ms），SO_RCVBUF 给足 128KB 字节额度避免先被字节
+   * 上限截断；旧配置残留别名曾把 mbox 覆盖成 6 包（~48ms），导致周期性丢包。 */
   state->data_socket = socket_utils_bind_udp(port, 1, 131072, &bound_port);
   if (state->data_socket < 0) {
     return ESP_FAIL;
+  }
+  int actual_rcvbuf = 0;
+  socklen_t rcvbuf_len = sizeof(actual_rcvbuf);
+  if (getsockopt(state->data_socket, SOL_SOCKET, SO_RCVBUF, &actual_rcvbuf,
+                 &rcvbuf_len) == 0) {
+    ESP_LOGI(TAG, "UDP data SO_RCVBUF requested=131072 actual=%d", actual_rcvbuf);
   }
   // Keep the receive loop awake so resend_retry_if_due() can repeat NACKs
   // even when no fresh RTP packets arrive.
@@ -559,9 +568,10 @@ static esp_err_t realtime_start(audio_stream_t *stream, uint16_t port) {
 
   state->task_handle = NULL;
   BaseType_t task_ret = xTaskCreatePinnedToCoreWithCaps(
-      receiver_task, "audio_recv", AUDIO_RECV_STACK_SIZE, stream, 8,
+      receiver_task, "audio_recv", AUDIO_RECV_STACK_SIZE, stream, 14,
       &state->task_handle, AUDIO_TASK_CORE,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  ESP_LOGI(TAG, "audio_recv: core=%d prio=14", AUDIO_TASK_CORE);
   if (task_ret != pdPASS || !state->task_handle) {
     ESP_LOGE(TAG, "Failed to create receiver task");
     if (state->control_socket > 0) {
@@ -577,9 +587,10 @@ static esp_err_t realtime_start(audio_stream_t *stream, uint16_t port) {
   if (state->control_socket > 0) {
     state->control_task_handle = NULL;
     task_ret = xTaskCreatePinnedToCoreWithCaps(
-        control_receiver_task, "ctrl_recv", AUDIO_CTRL_STACK_SIZE, stream, 7,
+        control_receiver_task, "ctrl_recv", AUDIO_CTRL_STACK_SIZE, stream, 10,
         &state->control_task_handle, AUDIO_TASK_CORE,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    ESP_LOGI(TAG, "ctrl_recv: core=%d prio=10", AUDIO_TASK_CORE);
     if (task_ret != pdPASS || !state->control_task_handle) {
       ESP_LOGE(TAG, "Failed to create control receiver task");
       close(state->control_socket);

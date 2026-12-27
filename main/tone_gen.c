@@ -10,6 +10,7 @@
 #include "esp32_s3_szp.h"
 #include "audio_out.h"
 #include "audio_visual.h"
+#include "psram_task.h"
 
 /*
  * 合成约定：16000Hz / 16bit / 双声道（L=R 复制，I2S 恒定立体声槽位，免来回重配时钟）。
@@ -66,7 +67,12 @@ static void tone_run(const tone_def_t *def)
         return;   /* AirPlay/TTS 占用输出：提示音让路（不混音） */
     }
 
-    int16_t *buf = heap_caps_malloc(TONE_CHUNK * 2 * sizeof(int16_t), MALLOC_CAP_DEFAULT);
+    int16_t *buf = heap_caps_malloc(TONE_CHUNK * 2 * sizeof(int16_t),
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        buf = heap_caps_malloc(TONE_CHUNK * 2 * sizeof(int16_t),
+                               MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
     if (buf == NULL) return;
 
     bool stop = false;
@@ -147,12 +153,16 @@ void tone_gen_init(void)
     /* 音频核：提示音写同一个 I2S TX，和 AirPlay 播放同核互斥更简单 */
 #if CONFIG_FREERTOS_UNICORE
     const int core = 0;
-    xTaskCreate(tone_task, "tone_task", 4096, NULL, 5, NULL);
+    BaseType_t ok = hmi_task_create_psram(tone_task, "tone_task", 4096, NULL, 5, NULL, core);
 #else
     const int core = 1;
-    xTaskCreatePinnedToCore(tone_task, "tone_task", 3072, NULL, 5, NULL, core);
+    BaseType_t ok = hmi_task_create_psram(tone_task, "tone_task", 3072, NULL, 5, NULL, core);
 #endif
-    ESP_LOGI("tasks", "tone_task: core=%d prio=5", core);
+    if (ok != pdPASS) {
+        ESP_LOGW("tasks", "tone_task 创建失败（提示音降级，不重启）");
+    } else {
+        ESP_LOGI("tasks", "tone_task: core=%d prio=5 stack=psram", core);
+    }
 }
 
 void tone_play(tone_id_t id)

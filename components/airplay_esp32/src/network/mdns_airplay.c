@@ -45,7 +45,7 @@ static const char *TAG = "mdns_airplay";
 // AppleTV3,2 = Apple TV, AudioAccessory5,1 = HomePod mini (speaker)
 #define AIRPLAY_MODEL "AudioAccessory5,1"
 
-void mdns_airplay_init(void) {
+esp_err_t mdns_airplay_init(void) {
   char mac_str[18];
   char device_id[18];
   char features_str[32];
@@ -81,7 +81,11 @@ void mdns_airplay_init(void) {
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], device_name);
 
   // Initialize mDNS
-  ESP_ERROR_CHECK(mdns_init());
+  esp_err_t mdns_err = mdns_init();
+  if (mdns_err != ESP_OK) {
+    ESP_LOGE(TAG, "mDNS init failed: %s", esp_err_to_name(mdns_err));
+    return mdns_err;
+  }
 
   // Set hostname. A bad name must not panic the device, so this is logged
   // like the service registrations below rather than ESP_ERROR_CHECK'd.
@@ -172,4 +176,5 @@ void mdns_airplay_init(void) {
     ESP_LOGE(TAG, "Failed to add _raop._tcp service: %s",
              esp_err_to_name(err_raop));
   }
+  return ESP_OK;
 }

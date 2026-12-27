@@ -191,11 +191,16 @@ uint32_t audio_receiver_get_advertised_latency_us(void) {
   return audio_timing_get_advertised_latency(&receiver.timing);
 }
 
-void audio_receiver_set_anchor_time(uint64_t clock_id, uint64_t network_time_ns,
-                                    uint32_t rtp_time) {
+static void set_anchor_time_internal(uint64_t clock_id,
+                                     uint64_t network_time_ns,
+                                     uint32_t rtp_time, bool periodic_sync) {
   if (!receiver.stream) {
     return;
   }
+
+  bool had_pause_snapshot = receiver.paused_rtp_valid;
+  bool force_realign = !receiver.timing.anchor_valid ||
+                       !receiver.timing.playing || had_pause_snapshot;
 
   int sample_rate = receiver.stream->format.sample_rate;
   if (sample_rate <= 0) {
@@ -220,6 +225,7 @@ void audio_receiver_set_anchor_time(uint64_t clock_id, uint64_t network_time_ns,
   // already empty when the flush happened (forward-seek).
   if (receiver.arm_gate_on_next_anchor) {
     receiver.arm_gate_on_next_anchor = false;
+    force_realign = true;
     receiver.discard_before_rtp = rtp_time;
     receiver.discard_before_rtp_valid = true;
     receiver.discard_above_rtp = rtp_time + gate_window;
@@ -288,6 +294,7 @@ void audio_receiver_set_anchor_time(uint64_t clock_id, uint64_t network_time_ns,
     int32_t delta = (int32_t)(rtp_time - reference_rtp);
     int32_t abs_delta = delta < 0 ? -delta : delta;
     if (abs_delta > seek_threshold) {
+      force_realign = true;
       ESP_LOGI(TAG,
                "Anchor change detected: ref_rtp=%lu new_rtp=%lu "
                "delta=%ld samples (%.1f s) - flushing & arming gates",
@@ -329,6 +336,7 @@ void audio_receiver_set_anchor_time(uint64_t clock_id, uint64_t network_time_ns,
     int32_t rtp_ahead = (int32_t)(oldest_rtp - rtp_time);
     int32_t abs_ahead = rtp_ahead < 0 ? -rtp_ahead : rtp_ahead;
     if (abs_ahead > seek_threshold) {
+      force_realign = true;
       ESP_LOGI(TAG,
                "Seek detected: oldest_rtp=%lu, new anchor rtp=%lu, "
                "delta=%ld samples (%.1f s) — flushing stale buffer",
@@ -359,11 +367,26 @@ void audio_receiver_set_anchor_time(uint64_t clock_id, uint64_t network_time_ns,
   // clock_id == 0 happens on the AirPlay 1 NTP path; in that case leave
   // the filter as-is (set or cleared by a prior 0xD7 anchor / TEARDOWN).
   if (clock_id != 0) {
-    ptp_clock_set_master_clock_id(clock_id);
+    uint64_t current_master = ptp_clock_get_master_clock_id();
+    if (!periodic_sync || current_master == 0 || current_master == clock_id) {
+      ptp_clock_set_master_clock_id(clock_id);
+    }
   }
 
-  audio_timing_set_anchor(&receiver.timing, &receiver.stream->format, clock_id,
-                          network_time_ns, rtp_time);
+  audio_timing_set_anchor_ex(&receiver.timing, &receiver.stream->format, clock_id,
+                             network_time_ns, rtp_time, periodic_sync,
+                             force_realign);
+}
+
+void audio_receiver_set_anchor_time(uint64_t clock_id, uint64_t network_time_ns,
+                                    uint32_t rtp_time) {
+  set_anchor_time_internal(clock_id, network_time_ns, rtp_time, false);
+}
+
+void audio_receiver_set_sync_anchor_time(uint64_t clock_id,
+                                         uint64_t network_time_ns,
+                                         uint32_t rtp_time) {
+  set_anchor_time_internal(clock_id, network_time_ns, rtp_time, true);
 }
 
 void audio_receiver_set_playing(bool playing) {

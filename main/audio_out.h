@@ -16,6 +16,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -52,6 +53,10 @@ bool audio_out_voice_active(void);
 bool audio_out_voice_tts_active(void);
 /* 开/关 16kHz 四通道录音口（仅 VOICE 持有期间）。 */
 esp_err_t audio_out_voice_mic_enable(bool enable);
+/* 唤醒词后台监听：仅在无 AirPlay/VOICE/告警且非停写 pending 时开/关 16kHz 录音口；
+ * 读取与 audio_out 状态检查同锁，关麦/切频不会插到一次读数中间。 */
+esp_err_t audio_out_wake_mic_set_active(bool active);
+esp_err_t audio_out_wake_mic_read(int16_t *raw4ch, int len_bytes);
 /* 按实际 TTS PCM 格式配置 ES8311 + I2S TX，并开 PA（仅 VOICE 持有期间）。 */
 esp_err_t audio_out_voice_prepare_play(uint32_t sample_rate, uint32_t bits,
                                        uint8_t channels);

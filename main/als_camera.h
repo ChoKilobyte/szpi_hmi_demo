@@ -83,7 +83,8 @@ esp_err_t als_camera_service_start(void);
 /* 非阻塞提交一次采集请求。队列满返回 ESP_ERR_TIMEOUT，调用方下一 tick 重试。 */
 esp_err_t als_camera_submit_capture(uint32_t seq);
 
-/* 非阻塞提交挂起/断电请求（deep=true 时反初始化 esp_video 并断电）。 */
+/* 非阻塞提交挂起请求（停流/关闭 fd；esp_video 与 VFS 注册保留到进程结束，
+ * 避免 ESP-IDF VFS unregister 留下 NULL 空槽导致 select() 崩溃）。 */
 esp_err_t als_camera_submit_suspend(bool deep);
 
 /* 非阻塞尝试取回一条结果；无结果返回 false。 */
@@ -106,8 +107,8 @@ esp_err_t als_camera_init(void);
 esp_err_t als_camera_capture_ex(als_frame_t *out, const volatile bool *cancel);
 esp_err_t als_camera_capture(als_frame_t *out);
 
-/* deep=true：停流/释放/关闭 fd/反初始化 esp_video/PWDN 断电。
- * 幂等；任何状态下都可调用。 */
+/* 停流/释放缓冲/关闭 fd；未初始化时按 deep 断电。esp_video 已初始化后
+ * 绝不再 deinit（VFS 注册常驻），幂等；任何状态下都可调用。 */
 esp_err_t als_camera_suspend(bool deep);
 
 bool als_camera_is_ready(void);

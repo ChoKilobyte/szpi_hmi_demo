@@ -6,6 +6,7 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp32_s3_szp.h"
+#include "psram_task.h"
 #include "ui_intent.h"
 #include "orientation.h"
 
@@ -130,9 +131,15 @@ void gesture_start(void)
 {
     /* UI 核：手势只投意图，和 LVGL 同核（Core 0）；I2C 读很轻，100ms 一次 */
 #if CONFIG_FREERTOS_UNICORE
-    xTaskCreate(gesture_task, "gesture_task", 4096, NULL, 3, NULL);
+    BaseType_t ok = hmi_task_create_psram_anycore(gesture_task, "gesture_task",
+                                                  4096, NULL, 3, NULL);
 #else
-    xTaskCreatePinnedToCore(gesture_task, "gesture_task", 2560, NULL, 3, NULL, 0);
+    BaseType_t ok = hmi_task_create_psram(gesture_task, "gesture_task", 2560,
+                                          NULL, 3, NULL, 0);
 #endif
-    ESP_LOGI("tasks", "gesture_task: core=0 prio=3");
+    if (ok != pdPASS) {
+        ESP_LOGW("tasks", "gesture_task 创建失败（手势/旋转降级，不重启）");
+    } else {
+        ESP_LOGI("tasks", "gesture_task: core=0 prio=3 stack=psram");
+    }
 }

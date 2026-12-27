@@ -17,6 +17,7 @@
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 
+#include "psram_task.h"
 #include "ui_intent.h"
 
 static const char *TAG = "wifi_net";
@@ -240,8 +241,16 @@ static void net_monitor_task(void *arg)
 esp_err_t wifi_net_start(void)
 {
     esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
+    if (err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        /* OTA 回滚到旧固件时可能遇到新版写过的 NVS 版本号：绝不整片擦除，保留配置。 */
+        ESP_LOGW(TAG, "NVS 版本号较新（可能回滚自新版固件）：保留 NVS，不执行整片擦除");
+    } else if (err == ESP_ERR_NVS_NO_FREE_PAGES) {
+        ESP_LOGW(TAG, "NVS 页耗尽，执行整片擦除重建（正常 OTA 回滚不会走此分支）");
+        err = nvs_flash_erase();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "NVS 擦除失败：%s", esp_err_to_name(err));
+            return err;
+        }
         err = nvs_flash_init();
     }
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
@@ -280,16 +289,28 @@ esp_err_t wifi_net_start(void)
         return err;
     }
 
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                                        &wifi_event_handler, NULL, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
-                                                        &wifi_event_handler, NULL, NULL));
+    err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                              &wifi_event_handler, NULL, NULL);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "WIFI_EVENT handler 注册失败：%s", esp_err_to_name(err));
+        return err;
+    }
+    err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                              &wifi_event_handler, NULL, NULL);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "IP_EVENT handler 注册失败：%s", esp_err_to_name(err));
+        return err;
+    }
 
     const esp_timer_create_args_t retry_args = {
         .callback = retry_timer_cb,
         .name = "wifi_retry",
     };
-    ESP_ERROR_CHECK(esp_timer_create(&retry_args, &s_retry_timer));
+    err = esp_timer_create(&retry_args, &s_retry_timer);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Wi-Fi 重连定时器创建失败：%s", esp_err_to_name(err));
+        return err;
+    }
 
     wifi_config_t wifi_cfg = {0};
     strncpy((char *)wifi_cfg.sta.ssid, WIFI_SSID, sizeof(wifi_cfg.sta.ssid) - 1);
@@ -301,16 +322,35 @@ esp_err_t wifi_net_start(void)
     wifi_cfg.sta.pmf_cfg.capable = true;
     wifi_cfg.sta.pmf_cfg.required = false;
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_set_mode 失败：%s", esp_err_to_name(err));
+        return err;
+    }
+    err = esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_set_config 失败：%s", esp_err_to_name(err));
+        return err;
+    }
     /* AirPlay 音频对抖动敏感：关掉 modem 省电，别让 Wi-Fi 睡进 DTIM */
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    err = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_set_ps 失败：%s", esp_err_to_name(err));
+        return err;
+    }
+    err = esp_wifi_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_start 失败：%s", esp_err_to_name(err));
+        return err;
+    }
 
     ESP_LOGI(TAG, "Wi-Fi station 启动：SSID '%s'（凭据持久化于 NVS）", WIFI_SSID);
 
     /* 网络监控很轻（2s 一次），留在 UI 核，别占音频核 */
-    xTaskCreatePinnedToCore(net_monitor_task, "net_mon", 2560, NULL, 4, NULL, 0);
-    ESP_LOGI("tasks", "net_mon: core=0 prio=4");
+    if (hmi_task_create_psram(net_monitor_task, "net_mon", 2560, NULL, 4, NULL, 0) != pdPASS) {
+        ESP_LOGW(TAG, "net_mon 任务创建失败（RSSI/掉线提示降级，不重启）");
+    } else {
+        ESP_LOGI("tasks", "net_mon: core=0 prio=4 stack=psram");
+    }
     return ESP_OK;
 }

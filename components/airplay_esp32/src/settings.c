@@ -3,6 +3,7 @@
 #include "dac.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_memory_utils.h"
 #include "nvs.h"
 #include <stdio.h>
 #include <string.h>
@@ -43,10 +44,14 @@ static bool g_bt_volume_loaded = false;
 
 static float g_eq_gains[SETTINGS_EQ_BANDS];
 static bool g_eq_loaded = false;
+/* 设备名缓存：settings_init() 在内部栈任务里读一次，后续 RTSP client
+ * （PSRAM 栈）处理 /info 时不再触碰 NVS/Flash。 */
+static char g_device_name[MAX_DEVICE_NAME_LEN + 1] = SETTINGS_DEFAULT_DEVICE_NAME;
+static bool g_device_name_loaded = false;
 
 esp_err_t settings_init(void) {
   // Load volume on init
-  nvs_handle_t nvs;
+  nvs_handle_t nvs = 0;
   esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs);
   if (err == ESP_OK) {
     int32_t vol_fixed;
@@ -65,7 +70,16 @@ esp_err_t settings_init(void) {
       ESP_LOGI(TAG, "Loaded EQ gains (%d bands)", SETTINGS_EQ_BANDS);
     }
 
+    size_t name_len = sizeof(g_device_name);
+    if (nvs_get_str(nvs, NVS_KEY_DEVICE_NAME, g_device_name, &name_len) != ESP_OK) {
+      strlcpy(g_device_name, SETTINGS_DEFAULT_DEVICE_NAME, sizeof(g_device_name));
+    }
+    g_device_name_loaded = true;
     nvs_close(nvs);
+  }
+  if (!g_device_name_loaded) {
+    strlcpy(g_device_name, SETTINGS_DEFAULT_DEVICE_NAME, sizeof(g_device_name));
+    g_device_name_loaded = true;
   }
 
   return ESP_OK;
@@ -102,7 +116,14 @@ esp_err_t settings_persist_volume(void) {
     return ESP_OK;
   }
 
-  nvs_handle_t nvs;
+  nvs_handle_t nvs = 0;
+  /* rtsp_client 等任务的栈在 PSRAM；Flash Cache 关闭期间 PSRAM 不可访问，
+   * 在 PSRAM 栈任务里写 NVS 会触发 cache_utils 断言重启。这里跳过持久化，
+   * 保留本次运行期音量，保证 AirPlay 断开时降级而不是整机复位。 */
+  if (esp_ptr_external_ram(&nvs)) {
+    ESP_LOGW(TAG, "Persist volume skipped: caller stack is in PSRAM");
+    return ESP_ERR_INVALID_STATE;
+  }
   esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "Failed to open NVS: %s", esp_err_to_name(err));
@@ -274,20 +295,23 @@ esp_err_t settings_get_device_name(char *name, size_t len) {
     return ESP_ERR_INVALID_ARG;
   }
 
-  nvs_handle_t nvs;
-  esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs);
-  if (err == ESP_OK) {
-    size_t required_size = len;
-    err = nvs_get_str(nvs, NVS_KEY_DEVICE_NAME, name, &required_size);
-    nvs_close(nvs);
-
-    if (err == ESP_OK && required_size <= len) {
-      return ESP_OK;
+  if (!g_device_name_loaded) {
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs);
+    if (err == ESP_OK) {
+      size_t required_size = sizeof(g_device_name);
+      err = nvs_get_str(nvs, NVS_KEY_DEVICE_NAME, g_device_name, &required_size);
+      nvs_close(nvs);
+      if (err != ESP_OK) {
+        strlcpy(g_device_name, SETTINGS_DEFAULT_DEVICE_NAME, sizeof(g_device_name));
+      }
+    } else {
+      strlcpy(g_device_name, SETTINGS_DEFAULT_DEVICE_NAME, sizeof(g_device_name));
     }
+    g_device_name_loaded = true;
   }
 
-  // Return default if not found or error
-  strncpy(name, SETTINGS_DEFAULT_DEVICE_NAME, len - 1);
+  strlcpy(name, g_device_name, len);
   name[len - 1] = '\0';
   return ESP_OK;
 }

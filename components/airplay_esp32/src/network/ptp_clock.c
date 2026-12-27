@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 
 #include "ptp_clock.h"
@@ -473,7 +474,7 @@ static void ptp_task(void *pvParameters) {
   }
 
   ptp.task_handle = NULL;
-  vTaskDelete(NULL);
+  vTaskDeleteWithCaps(NULL);
 }
 
 esp_err_t ptp_clock_init(void) {
@@ -500,8 +501,15 @@ esp_err_t ptp_clock_init(void) {
 
   // Start task
   ptp.running = true;
-  BaseType_t ret = task_create_spiram(ptp_task, "ptp_clock", 4096, NULL, 6,
-                                      &ptp.task_handle, &ptp.task_mem);
+  BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(
+      ptp_task, "ptp_clock", 4096, NULL, 6, &ptp.task_handle,
+      tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (ret != pdPASS || ptp.task_handle == NULL) {
+    ESP_LOGW(TAG, "ptp_clock PSRAM 栈创建失败，回退内部 RAM");
+    ret = xTaskCreatePinnedToCoreWithCaps(
+        ptp_task, "ptp_clock", 4096, NULL, 6, &ptp.task_handle,
+        tskNO_AFFINITY, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  }
   if (ret != pdPASS) {
     ESP_LOGE(TAG, "Failed to create PTP task");
     close(ptp.event_socket);
@@ -539,7 +547,6 @@ void ptp_clock_stop(void) {
   if (ptp.task_handle != NULL) {
     ESP_LOGW(TAG, "PTP task did not exit in time");
   }
-  task_free_spiram(&ptp.task_mem);
 }
 
 void ptp_clock_clear(void) {

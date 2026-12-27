@@ -7,10 +7,12 @@
  * Noto Sans CJK SC（Black/Medium）在构建前栅格化成 4bpp alpha 点阵，
  * 运行时只做查表 + alpha 混合，不依赖 LVGL、不占堆内存。
  * 曲名/设备名等运行时任意中文由 ui_qh_lvtext 走已加载的 18px 全字库。
- * 数据由 tools/gen_bitmap_font.py 生成（main/ui_bitmap_font_data.c）。
+ * 数据由 tools/gen_bitmap_font_bin.py 生成 bitmap_font.bin，存放于 LittleFS 资源 bank，
+ * 启动时加载到 PSRAM，不再编译进固件。
  */
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "s3_hd_render.h"
 
@@ -35,9 +37,13 @@ typedef struct {
     const ui_glyph_t *glyphs; /* 按码点升序 */
 } ui_font_t;
 
-extern const ui_font_t ui_font_18_black;   /* Hero 名称 / 页面标题 / 关键数值 */
-extern const ui_font_t ui_font_10_medium;  /* 正文 / 标签 / CTA */
-extern const ui_font_t ui_font_8_medium;   /* 眉标 / 微型标签 */
+extern ui_font_t ui_font_18_black;   /* Hero 名称 / 页面标题 / 关键数值 */
+extern ui_font_t ui_font_10_medium;  /* 正文 / 标签 / CTA */
+extern ui_font_t ui_font_8_medium;   /* 眉标 / 微型标签 */
+
+/* 从当前活动 LittleFS bank 加载 bitmap_font.bin 到 PSRAM（建页前调用）。 */
+int ui_bitmap_font_load(void);
+bool ui_bitmap_font_ready(void);
 
 /* 文本宽度（含 tracking；tracking 为每个字符后的额外像素）。
  * UTF-8 输入；未知码点按 '?' 宽度计。 */

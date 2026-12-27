@@ -156,8 +156,14 @@ esp_err_t audio_buffer_init(audio_buffer_t *buffer) {
   /* Temp assembly / decode buffer (same as before) */
   size_t max_pcm_bytes =
       (size_t)MAX_SAMPLES_PER_FRAME * AUDIO_MAX_CHANNELS * sizeof(int16_t);
-  buffer->frame_buffer =
-      (uint8_t *)malloc(sizeof(audio_frame_header_t) + max_pcm_bytes);
+  buffer->frame_buffer = (uint8_t *)heap_caps_malloc(
+      sizeof(audio_frame_header_t) + max_pcm_bytes,
+      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!buffer->frame_buffer) {
+    buffer->frame_buffer = (uint8_t *)heap_caps_malloc(
+        sizeof(audio_frame_header_t) + max_pcm_bytes,
+        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  }
   if (!buffer->frame_buffer) {
     ESP_LOGE(TAG, "Failed to allocate frame buffer");
     audio_buffer_deinit(buffer);
@@ -193,7 +199,7 @@ void audio_buffer_deinit(audio_buffer_t *buffer) {
   buffer->free_stack = NULL;
 
   if (buffer->frame_buffer) {
-    free(buffer->frame_buffer);
+    heap_caps_free(buffer->frame_buffer);
     buffer->frame_buffer = NULL;
     buffer->decode_buffer = NULL;
     buffer->decode_capacity_samples = 0;

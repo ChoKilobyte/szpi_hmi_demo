@@ -31,6 +31,11 @@
 #include "butler_service.h"
 #include "mijia_service.h"
 #include "voice_ai.h"
+#include "wake_word.h"
+#include "asset_store.h"
+#include "ota_manager.h"
+#include "ui_bitmap_font.h"
+#include "psram_task.h"
 
 /* P0 渲染内核自检（仅编译期，不产生运行代码）：
  * 320x240 RGB565 帧缓冲 = 153600 字节，放 PSRAM。 */
@@ -117,65 +122,99 @@ static QueueHandle_t s_boot_q = NULL;
 static void IRAM_ATTR boot_isr(void *arg)
 {
     (void)arg;
+    if (s_boot_q == NULL) return;
     uint32_t n = 1;
-    xQueueSendFromISR(s_boot_q, &n, NULL);
+    BaseType_t hp = pdFALSE;
+    xQueueSendFromISR(s_boot_q, &n, &hp);
+    if (hp == pdTRUE) portYIELD_FROM_ISR();
+}
+
+static void boot_post_intent(intent_type_t type, const char *what)
+{
+    bool ok = intent_post(type, 0);
+    if (!ok) {
+        ESP_LOGE(TAG, "BOOT %s: intent_post(type=%d) 失败（意图队列满？）",
+                 what, (int)type);
+    } else {
+        ESP_LOGI(TAG, "BOOT %s -> intent=%d", what, (int)type);
+    }
 }
 
 static void boot_task(void *arg)
 {
     (void)arg;
-    uint32_t n;
+    bool raw_down = (gpio_get_level(BOOT_GPIO) == 0);
+    bool candidate_down = raw_down;
+    bool stable_down = raw_down;
     bool pending_click = false;
+    bool this_is_double = false;
+    bool long_fired = false;
+    int64_t candidate_since_us = esp_timer_get_time();
+    int64_t press_start_us = candidate_since_us;
     int64_t first_click_us = 0;
+
+    ESP_LOGI(TAG, "boot_task 启动：GPIO%d 轮询消抖+ISR唤醒 level=%d（短按PTT/双击旋转/长按3s告警）",
+             (int)BOOT_GPIO, stable_down ? 0 : 1);
+
     for (;;) {
-        TickType_t wait = portMAX_DELAY;
-        if (pending_click) {
-            int64_t remaining_us = DOUBLE_CLICK_WINDOW_US -
-                                   (esp_timer_get_time() - first_click_us);
-            wait = remaining_us > 0 ? pdMS_TO_TICKS((remaining_us + 999) / 1000) : 0;
-        }
-        if (xQueueReceive(s_boot_q, &n, wait) != pdTRUE) {
-            if (pending_click &&
-                esp_timer_get_time() - first_click_us >= DOUBLE_CLICK_WINDOW_US) {
-                pending_click = false;
-                intent_post(INTENT_PTT, 0);            // 单击：窗口结束后才进聆听
+        uint32_t n;
+        if (s_boot_q != NULL) {
+            (void)xQueueReceive(s_boot_q, &n, pdMS_TO_TICKS(10));
+            while (xQueueReceive(s_boot_q, &n, 0) == pdTRUE) {
             }
-            continue;
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
 
-        vTaskDelay(pdMS_TO_TICKS(30));                 // 消抖
-        if (gpio_get_level(BOOT_GPIO) != 0) continue;  // 抖动，忽略
-
-        int64_t pressed_us = esp_timer_get_time();
-        bool double_click = pending_click &&
-                            pressed_us - first_click_us < DOUBLE_CLICK_WINDOW_US;
-        if (pending_click && !double_click) {
-            /* 第二次按下时窗口已过：先补发上一次单击，本次重新等待判定。 */
-            pending_click = false;
-            intent_post(INTENT_PTT, 0);
+        int64_t now = esp_timer_get_time();
+        raw_down = (gpio_get_level(BOOT_GPIO) == 0);
+        if (raw_down != candidate_down) {
+            candidate_down = raw_down;
+            candidate_since_us = now;
         }
-
-        int held_ms = 0;
-        bool long_fired = false;
-        while (gpio_get_level(BOOT_GPIO) == 0) {       // 等松开
-            vTaskDelay(pdMS_TO_TICKS(50));
-            held_ms += 50;
-            if (!long_fired && held_ms >= LONG_PRESS_MS) {
-                long_fired = true;
-                intent_post(INTENT_ALERT_DEMO, 0);     // 长按 3s：告警演示
+        if (candidate_down != stable_down && now - candidate_since_us >= 20000) {
+            stable_down = candidate_down;
+            if (stable_down) {
+                ESP_LOGI(TAG, "BOOT 按下确认：level=0 pending=%d", pending_click ? 1 : 0);
+                press_start_us = now;
+                long_fired = false;
+                this_is_double = pending_click &&
+                                 now - first_click_us < DOUBLE_CLICK_WINDOW_US;
+                if (pending_click && !this_is_double) {
+                    pending_click = false;
+                    boot_post_intent(INTENT_PTT, "短按(超时补发)");
+                }
+            } else {
+                ESP_LOGI(TAG, "BOOT 松开确认：按下时长=%lldms",
+                         (long long)((now - press_start_us) / 1000));
+                if (long_fired) {
+                    pending_click = false;
+                    this_is_double = false;
+                } else if (this_is_double) {
+                    pending_click = false;
+                    this_is_double = false;
+                    boot_post_intent(INTENT_ROTATE_DISPLAY, "双击旋转");
+                } else {
+                    pending_click = true;
+                    first_click_us = now;
+                    ESP_LOGI(TAG, "BOOT 短按已记录，等待 %.0f ms 双击窗口（双击=旋转，超时=PTT）",
+                             DOUBLE_CLICK_WINDOW_US / 1000.0);
+                }
             }
         }
-        if (long_fired) {
-            pending_click = false;                     // 长按取消未决单击/双击
-            continue;
-        }
-        if (double_click) {
+
+        now = esp_timer_get_time();
+        if (stable_down && !long_fired &&
+            now - press_start_us >= (int64_t)LONG_PRESS_MS * 1000) {
+            long_fired = true;
             pending_click = false;
-            intent_post(INTENT_ROTATE_DISPLAY, 0);     // 双击只翻转，不触发 PTT
-            continue;
+            this_is_double = false;
+            boot_post_intent(INTENT_ALERT_DEMO, "长按3s");
+        } else if (!stable_down && pending_click &&
+                   now - first_click_us >= DOUBLE_CLICK_WINDOW_US) {
+            pending_click = false;
+            boot_post_intent(INTENT_PTT, "短按(单击)");
         }
-        pending_click = true;
-        first_click_us = esp_timer_get_time();
     }
 }
 
@@ -188,11 +227,25 @@ static void boot_key_init(void)
         .pull_down_en = 0,
         .pull_up_en = 1,
     };
-    gpio_config(&io);
+    esp_err_t gpio_ret = gpio_config(&io);
+    if (gpio_ret != ESP_OK) {
+        ESP_LOGE(TAG, "BOOT GPIO%d 配置失败：%s（PTT 不可用）",
+                 (int)BOOT_GPIO, esp_err_to_name(gpio_ret));
+    }
     s_boot_q = xQueueCreate(4, sizeof(uint32_t));
+    if (s_boot_q == NULL) {
+        ESP_LOGE(TAG, "BOOT 事件队列创建失败（PTT 不可用）");
+        return;
+    }
+    ESP_LOGI(TAG, "BOOT 按键初始化：GPIO%d 上拉输入，当前电平=%d",
+             (int)BOOT_GPIO, gpio_get_level(BOOT_GPIO));
     /* UI 核：按键回调只投意图，和 UI 一起留在 Core 0 */
-    xTaskCreatePinnedToCore(boot_task, "boot_task", 2560, NULL, 6, NULL, HMI_UI_CORE);
-    ESP_LOGI("tasks", "boot_task: core=%d prio=6", HMI_UI_CORE);
+    if (hmi_task_create_psram(boot_task, "boot_task", 2560, NULL, 6, NULL,
+                              HMI_UI_CORE) != pdPASS) {
+        ESP_LOGW(TAG, "boot_task 创建失败（BOOT 键降级，不重启）");
+    } else {
+        ESP_LOGI("tasks", "boot_task: core=%d prio=6 stack=psram", HMI_UI_CORE);
+    }
     esp_err_t isr_ret = gpio_install_isr_service(0);
     if (isr_ret == ESP_OK || isr_ret == ESP_ERR_INVALID_STATE) {
         s_gpio_isr_service_ready = true;
@@ -200,7 +253,13 @@ static void boot_key_init(void)
     if (isr_ret != ESP_OK && isr_ret != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(TAG, "gpio isr service install failed");
     }
-    gpio_isr_handler_add(BOOT_GPIO, boot_isr, NULL);
+    esp_err_t add_ret = gpio_isr_handler_add(BOOT_GPIO, boot_isr, NULL);
+    if (add_ret != ESP_OK) {
+        ESP_LOGE(TAG, "BOOT GPIO%d ISR 注册失败：%s（PTT 不可用）",
+                 (int)BOOT_GPIO, esp_err_to_name(add_ret));
+    } else {
+        ESP_LOGI(TAG, "BOOT GPIO%d 下降沿 ISR 已注册", (int)BOOT_GPIO);
+    }
 }
 
 /*---------------- AirPlay 接入：事件→意图，网络就绪→起服务 ----------------*/
@@ -225,9 +284,29 @@ static esp_err_t airplay_audio_end(void)   { return audio_out_airplay_end(); }
 static esp_err_t airplay_audio_mute(bool mute) { return bsp_codec_mute_set(mute); }
 
 static QueueHandle_t s_airplay_svc_q = NULL;
+static volatile bool s_ota_quiescing;
+static volatile bool s_airplay_want_running;
+static int64_t s_airplay_next_retry_ms;
 
 #define AP_SVC_STOP  0
 #define AP_SVC_START 1
+#define AP_SVC_RETRY_MS 5000
+
+static void airplay_try_start_now(void)
+{
+    if (!s_airplay_want_running || s_ota_quiescing ||
+        airplay_esp32_is_running()) {
+        return;
+    }
+    esp_err_t err = airplay_esp32_start();
+    if (err == ESP_OK) {
+        s_airplay_next_retry_ms = 0;
+        return;
+    }
+    s_airplay_next_retry_ms = esp_timer_get_time() / 1000 + AP_SVC_RETRY_MS;
+    ESP_LOGW(TAG, "AirPlay 服务启动失败，%d ms 后重试（其余功能不受影响）：%s",
+             AP_SVC_RETRY_MS, esp_err_to_name(err));
+}
 
 /* 独立任务起/停服务：PTP/HAP/mDNS/RTSP 初始化耗时较长，别卡住意图路由。
  * NET_DOWN 也必须在这里调用公共 airplay_esp32_stop()，不能在 mainTask 阻塞。 */
@@ -236,28 +315,26 @@ static void airplay_service_task(void *arg)
     (void)arg;
     uint8_t cmd;
     for (;;) {
-        if (xQueueReceive(s_airplay_svc_q, &cmd, portMAX_DELAY) != pdTRUE) continue;
-
-        if (cmd == AP_SVC_STOP) {
-            if (airplay_esp32_is_running()) {
-                airplay_esp32_stop();
-                ESP_LOGW(TAG, "AirPlay 服务已因断网停止（会话/RTSP/mDNS）");
+        if (xQueueReceive(s_airplay_svc_q, &cmd, pdMS_TO_TICKS(1000)) == pdTRUE) {
+            if (cmd == AP_SVC_STOP) {
+                s_airplay_want_running = false;
+                s_airplay_next_retry_ms = 0;
+                if (airplay_esp32_is_running()) {
+                    airplay_esp32_stop();
+                    ESP_LOGW(TAG, "AirPlay 服务已因断网/OTA 停止（会话/RTSP/mDNS）");
+                }
+                continue;
             }
+            s_airplay_want_running = true;
+            s_airplay_next_retry_ms = 0;
+            if (s_ota_quiescing || airplay_esp32_is_running()) continue;
+            airplay_try_start_now();
             continue;
         }
-        if (airplay_esp32_is_running()) continue;
-
-        /* mDNS 广播依赖 IP：拿到 IP 后可能还要等 mDNS 栈就绪，重试几次 */
-        esp_err_t err = ESP_FAIL;
-        for (int i = 0; i < 5 && err != ESP_OK; i++) {
-            err = airplay_esp32_start();
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "AirPlay 服务启动失败，1s 后重试：%s", esp_err_to_name(err));
-                vTaskDelay(pdMS_TO_TICKS(1000));
-            }
-        }
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "AirPlay 服务未能启动");
+        if (s_airplay_want_running && !s_ota_quiescing &&
+            !airplay_esp32_is_running() &&
+            esp_timer_get_time() / 1000 >= s_airplay_next_retry_ms) {
+            airplay_try_start_now();
         }
     }
 }
@@ -265,6 +342,9 @@ static void airplay_service_task(void *arg)
 static void airplay_net_ready(bool up)
 {
     if (s_airplay_svc_q) {
+        if (up && s_ota_quiescing) return;
+        s_airplay_want_running = up;
+        if (up) s_airplay_next_retry_ms = 0;
         uint8_t cmd = up ? AP_SVC_START : AP_SVC_STOP;
         xQueueSend(s_airplay_svc_q, &cmd, 0);
     }
@@ -318,11 +398,18 @@ static void airplay_init(void)
 
     s_airplay_svc_q = xQueueCreate(2, sizeof(uint8_t));
     /* AirPlay 的两个辅助任务全部归音频核 */
-    xTaskCreatePinnedToCore(airplay_service_task, "airplay_svc", 4096, NULL, 4, NULL,
-                            HMI_AUDIO_CORE);
-    xTaskCreatePinnedToCore(airplay_volume_task, "ap_vol", 2560, NULL, 3, NULL,
-                            HMI_AUDIO_CORE);
-    ESP_LOGI("tasks", "airplay_svc/ap_vol: core=%d prio=4/3", HMI_AUDIO_CORE);
+    /* airplay_svc 会调用 hap_init()/audio_output_init() 读/写 NVS，必须使用
+     * 内部 RAM 栈（Flash Cache 关闭期间 PSRAM 栈不可访问）。 */
+    if (xTaskCreatePinnedToCore(airplay_service_task, "airplay_svc", 4096, NULL,
+                                4, NULL, HMI_AUDIO_CORE) != pdPASS) {
+        ESP_LOGW(TAG, "airplay_svc 任务创建失败（AirPlay 降级，不重启）");
+    }
+    if (hmi_task_create_psram(airplay_volume_task, "ap_vol", 2560, NULL, 3,
+                              NULL, HMI_AUDIO_CORE) != pdPASS) {
+        ESP_LOGW(TAG, "ap_vol 任务创建失败（仅音量同步降级，不重启）");
+    }
+    ESP_LOGI("tasks", "airplay_svc(internal)/ap_vol(psram): core=%d prio=4/3",
+             HMI_AUDIO_CORE);
 
     const airplay_config_t cfg = {
         .i2s_tx_handle = bsp_i2s_get_tx_handle(),
@@ -337,6 +424,32 @@ static void airplay_init(void)
     }
 }
 
+/* OTA 业务静默/恢复：暂停 AirPlay 服务与自动亮度采样、屏蔽新 PTT，恢复时重新拉起 AirPlay。 */
+void app_ota_set_quiescing(bool quiesce)
+{
+    s_ota_quiescing = quiesce;
+    if (quiesce) {
+        s_airplay_want_running = false;
+        s_airplay_next_retry_ms = 0;
+        auto_als_notify_screen(true, false, false);
+        if (s_airplay_svc_q) {
+            uint8_t cmd = AP_SVC_STOP;
+            xQueueSend(s_airplay_svc_q, &cmd, 0);
+        }
+        if (airplay_esp32_is_running()) airplay_esp32_stop();
+        ESP_LOGW(TAG, "OTA quiescing: AirPlay/ALS/PTT paused");
+    } else {
+        auto_als_notify_screen(false, false, false);
+        airplay_net_ready(true);
+        ESP_LOGI(TAG, "OTA quiescing released");
+    }
+}
+
+bool app_ota_is_quiescing(void)
+{
+    return s_ota_quiescing;
+}
+
 /*---------------- 意图路由器（mainTask 内）：(当前状态, 意图) → 动作 ----------------*/
 
 static uint32_t s_voice_ui_gen;
@@ -348,6 +461,37 @@ static void alert_pause_airplay(void)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "AirPlay 告警暂停待重试：%s", esp_err_to_name(err));
     }
+}
+
+#define MOOD_PENDING_MAX_AGE_MS 30000LL
+
+static struct {
+    bool valid;
+    int64_t at_ms;
+    int valence_pm;
+    int arousal_pm;
+    char mood[64];
+} s_pending_mood;
+
+static void mood_dispatch(const char *mood, int valence_pm, int arousal_pm)
+{
+    ui_post_evt2(UI_EVT_EMOTION, valence_pm, arousal_pm, mood);
+    char toast[64];
+    snprintf(toast, sizeof(toast), "心情：%.48s", mood);
+    ui_post_evt(UI_EVT_TOAST, 0, toast);
+}
+
+static void mood_flush_pending(void)
+{
+    if (!s_pending_mood.valid) return;
+    s_pending_mood.valid = false;
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    if (now_ms - s_pending_mood.at_ms > MOOD_PENDING_MAX_AGE_MS) {
+        ESP_LOGI(TAG, "暂存情绪已过期（>%d ms），丢弃", (int)MOOD_PENDING_MAX_AGE_MS);
+        return;
+    }
+    ESP_LOGI(TAG, "语音/告警回 IDLE，应用暂存情绪：mood=%s", s_pending_mood.mood);
+    mood_dispatch(s_pending_mood.mood, s_pending_mood.valence_pm, s_pending_mood.arousal_pm);
 }
 
 static void alert_dismiss(void)
@@ -367,6 +511,7 @@ static void alert_dismiss(void)
     ui_post_evt(UI_EVT_ALERT_HIDE, 0, NULL);
     s_state = UI_STATE_IDLE;
     ui_post_evt(UI_EVT_STATE, s_state, NULL);
+    mood_flush_pending();
     als_notify_screen_state();
 }
 
@@ -511,9 +656,16 @@ static void intent_router(const intent_t *it)
 
     switch (it->type) {
     case INTENT_WAKE:
-    case INTENT_PTT:
+    case INTENT_PTT: {
+        const char *name = (it->type == INTENT_PTT) ? "INTENT_PTT" : "INTENT_WAKE";
+        if (s_ota_quiescing) {
+            ESP_LOGW(TAG, "%s 被 OTA quiescing 忽略", name);
+            break;
+        }
+        ESP_LOGI(TAG, "%s -> voice_ai_ptt (state=%d)", name, (int)s_state);
         voice_ai_ptt();
         break;
+    }
 
     case INTENT_VOICE_EVT: {
         if (s_state == UI_STATE_ALERT) break;
@@ -527,6 +679,7 @@ static void intent_router(const intent_t *it)
         case VOICE_UI_STATE:
             s_state = (ui_state_t)it->payload2;
             ui_post_evt(UI_EVT_STATE, s_state, NULL);
+            if (s_state == UI_STATE_IDLE) mood_flush_pending();
             ESP_LOGI(TAG, "voice UI state -> %d gen=%u", (int)s_state,
                      (unsigned)it->generation);
             break;
@@ -537,6 +690,8 @@ static void intent_router(const intent_t *it)
             ui_post_evt(UI_EVT_TOAST, 0, it->text);
             break;
         case VOICE_UI_FAILED:
+            ESP_LOGW(TAG, "voice UI failed: %s (gen=%u)",
+                     it->text, (unsigned)it->generation);
             ui_post_evt(UI_EVT_VOICE_FAILED, 0, it->text);
             break;
         case VOICE_UI_RIPPLE:
@@ -747,6 +902,21 @@ static void intent_router(const intent_t *it)
         ui_post_evt(UI_EVT_EMOTION, 0, it->text);     // 小智协议字符串直达表情映射
         break;
 
+    case INTENT_MOOD:
+        if (s_state == UI_STATE_IDLE) {
+            mood_dispatch(it->text, it->payload, it->payload2);
+        } else {
+            s_pending_mood.valid = true;
+            s_pending_mood.at_ms = esp_timer_get_time() / 1000;
+            s_pending_mood.valence_pm = it->payload;
+            s_pending_mood.arousal_pm = it->payload2;
+            snprintf(s_pending_mood.mood, sizeof(s_pending_mood.mood),
+                     "%s", it->text);
+            ESP_LOGI(TAG, "state=%d 非 IDLE，暂存情绪 mood=%s（回 IDLE 后应用）",
+                     (int)s_state, s_pending_mood.mood);
+        }
+        break;
+
     /*---------------- 网络：Wi-Fi 状态与 SNTP 对时 ----------------*/
     case INTENT_NET_UP: {
         s_online = true;
@@ -850,6 +1020,7 @@ static void intent_router(const intent_t *it)
     }
 
     case INTENT_ROTATE_DISPLAY:
+        ESP_LOGI(TAG, "INTENT_ROTATE_DISPLAY -> orientation_flip（关闭自动旋转）");
         orientation_set_auto(false);
         orientation_flip();
         ui_post_evt(UI_EVT_AUTO_ROTATE, 0, NULL);
@@ -946,13 +1117,27 @@ void app_main(void)
 
     /* 3. UI（LVGL 单线程纪律：建控件在 lvgl_port_lock 内） */
     if (lvgl_port_lock(0)) {
-        ui_fonts_init();          /* 18 号中文字库 → ui_font_cn()；失败自动退回全字库 */
+        int64_t t_assets = esp_timer_get_time();
+        esp_err_t asset_err = asset_store_init(); /* LittleFS 挂载并选定当前槽资源 bank */
+        ESP_LOGI(TAG, "[init] asset_store: %s (%lld ms)", esp_err_to_name(asset_err),
+                 (long long)((esp_timer_get_time() - t_assets) / 1000));
+        int64_t t_fonts = esp_timer_get_time();
+        esp_err_t font_err = ui_fonts_init(); /* 失败退回内嵌 20 号小字库 */
+        ESP_LOGI(TAG, "[init] ui_fonts: %s (%lld ms)", esp_err_to_name(font_err),
+                 (long long)((esp_timer_get_time() - t_fonts) / 1000));
+        int64_t t_bmfont = esp_timer_get_time();
+        int bm_err = ui_bitmap_font_load(); /* 失败退回内嵌 ASCII 小字库/占位 */
+        ESP_LOGI(TAG, "[init] bitmap_font: code=%d (%lld ms)", bm_err,
+                 (long long)((esp_timer_get_time() - t_bmfont) / 1000));
         ui_theme_init();
         lv_obj_t *scr = lv_scr_act();
         /* 青花瓷四页是唯一 UI；自绘帧缓冲分配失败时记录错误，不再回退旧三页。 */
+        int64_t t_ui = esp_timer_get_time();
         if (!ui_hd_home_create(scr)) {
             ESP_LOGE(TAG, "Qinghua 4-page UI create failed");
         }
+        ESP_LOGI(TAG, "[init] ui_hd_home_create done (%lld ms)",
+                 (long long)((esp_timer_get_time() - t_ui) / 1000));
         ui_alert_init();
         ui_toast_init();
         ui_intent_start_drain();
@@ -962,11 +1147,24 @@ void app_main(void)
         ui_post_evt(UI_EVT_AUTO_BRIGHTNESS, s_auto_brightness_enabled, NULL);
         ui_post_evt(UI_EVT_AUTO_ROTATE, orientation_get_auto(), NULL);
         ui_post_evt(UI_EVT_DISPLAY_ROTATION, orientation_get_angle(), NULL);
-        ESP_LOGI(TAG, "[mem] ui built (qinghua): internal=%u B (largest %u B) PSRAM=%u B",
+        ESP_LOGI(TAG, "[mem] ui built (qinghua): internal=%u B (largest %u B) PSRAM=%u B (largest %u B)",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        lvgl_port_unlock();
+    }
+
+    /* 3b. OTA 管理器优先创建：放在 ALS/语音/MQTT 等任务之前，保证 12KB 内部
+     * 栈任务一定能建起来（OTA 下载运行时需要内部栈执行 Flash/NVS 擦写）。
+     * 此时 LittleFS/字体/资源已挂载，PENDING_VERIFY 首启自检可立即运行。 */
+    if (ota_manager_init() != ESP_OK) {
+        ESP_LOGE(TAG, "ota_manager_init failed（OTA 降级，不重启）");
+    } else {
+        ESP_LOGI(TAG, "[mem] ota task created: internal=%u B (largest %u B) PSRAM=%u B",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-        lvgl_port_unlock();
     }
 
     /* 4. 提示音 / BOOT 键 / 手势 / 流程定时器 */
@@ -983,15 +1181,19 @@ void app_main(void)
     als_notify_screen_state();
 
     /* 5. Wi-Fi + SNTP（异步：连上才投 INTENT_NET_UP，不阻塞 UI 上线） */
-    ESP_LOGI(TAG, "[mem] before wifi: internal=%u B (largest %u B)",
+    ESP_LOGI(TAG, "[mem] before wifi: internal=%u B (largest %u B) PSRAM=%u B (largest %u B)",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
     if (wifi_net_start() != ESP_OK) {
         ESP_LOGE(TAG, "wifi_net_start failed, 离线运行");
     }
-    ESP_LOGI(TAG, "[mem] wifi started: internal=%u B (largest %u B)",
+    ESP_LOGI(TAG, "[mem] wifi started: internal=%u B (largest %u B) PSRAM=%u B (largest %u B)",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
 
     /* 6. AirPlay 2 接收器（拿 BSP 的 I2S TX 句柄；服务等拿到 IP 后再起） */
     airplay_init();
@@ -1000,10 +1202,13 @@ void app_main(void)
     if (!voice_ai_start()) {
         ESP_LOGW(TAG, "语音 AI 链路初始化失败，PTT 不可用");
     }
+    if (!wake_word_start()) {
+        ESP_LOGW(TAG, "唤醒词任务启动失败，仍可使用 BOOT 短按 PTT");
+    }
     /* 6c. 首页网络服务：Host 未配置时静默降级，不影响 UI/音频/AirPlay。
      * 两个任务只更新 home_model，绝不在绘制线程做 HTTP/MQTT。 */
     if (!mijia_service_start()) {
-        ESP_LOGW(TAG, "米家 MQTT 未启动（检查 HMI_CHOBIST_HOST 配置）");
+        ESP_LOGW(TAG, "米家 MQTT 未启动（离线降级；检查 HMI_CHOBIST_HOST 或内存日志）");
     }
     if (!butler_service_start()) {
         ESP_LOGW(TAG, "butler HTTP 未启动（检查 HMI_CHOBIST_HOST 配置）");

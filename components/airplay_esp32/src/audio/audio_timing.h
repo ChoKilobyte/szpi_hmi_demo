@@ -61,6 +61,18 @@ typedef struct {
   bool servo_engaged;
   uint8_t servo_phase;
   uint32_t servo_trims;
+  // Clock domain chosen when the current anchor was accepted (0=local,
+  // 1=PTP, 2=NTP). Kept fixed for the anchor's lifetime so transient PTP
+  // lock flicker never jumps target_ns between PTP/NTP/local domains.
+  uint8_t sync_mode;
+  // Anchor hysteresis/debounce state: non-forced anchor updates must move the
+  // RTP->network-time mapping by more than a small jitter band and agree
+  // across consecutive candidates before replacing a valid anchor.
+  int64_t last_anchor_change_us;
+  uint64_t cand_network_time_ns;
+  uint32_t cand_rtp_time;
+  uint8_t cand_count;
+  uint32_t anchor_ignored_count;
   // Quick-start flag: set after a seek/flush/track-change so that
   // audio_timing_read starts playback with just 1 buffered frame instead of
   // waiting for target_buffer_frames.  Anchor-based timing is used from the
@@ -117,6 +129,10 @@ void audio_timing_set_playout_latency(audio_timing_t *timing,
 void audio_timing_set_anchor(audio_timing_t *timing,
                              const audio_format_t *format, uint64_t clock_id,
                              uint64_t network_time_ns, uint32_t rtp_time);
+bool audio_timing_set_anchor_ex(audio_timing_t *timing,
+                                const audio_format_t *format, uint64_t clock_id,
+                                uint64_t network_time_ns, uint32_t rtp_time,
+                                bool periodic_sync, bool force);
 void audio_timing_set_playing(audio_timing_t *timing, bool playing);
 size_t audio_timing_read(audio_timing_t *timing, audio_buffer_t *buffer,
                          const audio_stream_t *stream, audio_stats_t *stats,

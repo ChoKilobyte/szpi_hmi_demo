@@ -135,10 +135,11 @@ menu "家居智能管家 · 网络配置"
         config HMI_VOICE_MIC_SLOT
             int "录音选中的 ES7210 raw 通道（0..3）"
             range 0 3
-            default 0
+            default 1
             help
-                首版固定选择一个 raw 通道（不做四路求和）。需真机逐麦审计后
-                按物理麦克风对应关系填入；串口每会话汇总四路 RMS/峰值/DC/削波。
+                首版固定选择一个 raw 通道（不做四路求和）。BSP raw 通道 0 是 AEC
+                回声参考（ref），1/3 才是麦克风通道，默认取 1；串口每会话汇总
+                四路 RMS/峰值/DC/削波供逐麦审计。
 
         config HMI_VOICE_VAD_ENABLE
             bool "启用本地 VAD 端点检测"
@@ -217,6 +218,63 @@ menu "家居智能管家 · 网络配置"
             int "减亮速率上限（百分点/秒）"
             range 1 100
             default 8
+    endmenu
+
+
+    menu "OTA 空中升级（架构_OTA空中升级.md）"
+        config HMI_OTA_LAN_BASE_URL
+            string "chobist LAN OTA 服务根 URL（留空则用 chobist 主机拼接）"
+            default ""
+            help
+                例如 http://192.168.0.7:5000。留空时若配置了 HMI_CHOBIST_HOST，
+                使用 http://<HMI_CHOBIST_HOST>:<HMI_HTTP_PORT>，否则回退到
+                设计文档默认 http://192.168.0.7:5000。
+
+        config HMI_OTA_VPS_BASE_URL
+            string "VPS OTA 根 URL（HTTPS，留空则禁用 VPS 通道）"
+            default ""
+            help
+                例如 https://<实际域名>:62161。域名与证书 SAN 必须一致；
+                也可通过 NVS ota_state.vps_url 下发覆盖。VPS 请求自动带
+                Authorization: Bearer <token>，Token 取 NVS ota_sec.token
+                （或开发期 CONFIG_HMI_OTA_VPS_TOKEN），不写日志。
+
+        config HMI_OTA_CHANNEL
+            string "发布通道"
+            default "stable"
+
+        config HMI_OTA_MANIFEST_PUBKEY
+            string "manifest Ed25519 验签公钥（64 位十六进制）"
+            default "3647fd8b3eacd6a5049c133658f5b5d3cd4eebbd62d2345413839c990f243b7c"
+            help
+                默认对应离线密钥 /home/chobytes/.config/xiaoan-ota/manifest_ed25519.pem。
+                私钥不入库；换密钥后用 tools/ota_keygen.py 输出替换，或用 NVS
+                ota_state.pubkey 平滑覆盖（双公钥轮换窗口由发布工具保证）。
+
+        config HMI_OTA_VPS_TOKEN
+            string "开发期 VPS Bearer Token（量产请用 NVS ota_sec.token）"
+            default ""
+
+        config HMI_OTA_CURRENT_SEQ
+            int "USB 基线固件的 release_seq"
+            default 1
+            help
+                首次 USB 烧录基线时写入 NVS ota_state.cur_seq 的初值；此后由
+                OTA 首启自检通过后自动提升，拒绝低于该值的发布包。
+
+        config HMI_OTA_BOOT_CHECK
+            bool "启动联网后仅检查 manifest（不自动下载/重启）"
+            default y
+
+        config HMI_OTA_MIN_INTERNAL_KB
+            int "OTA 擦写前内部 RAM 最大空闲块门限（KiB，待真机校准）"
+            range 16 256
+            default 32
+
+        config HMI_OTA_MIN_PSRAM_KB
+            int "OTA 擦写前 PSRAM 空闲门限（KiB）"
+            range 512 8192
+            default 2048
     endmenu
 
 endmenu

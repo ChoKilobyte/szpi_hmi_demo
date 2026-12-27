@@ -1,6 +1,33 @@
 --- a/src/driver_dvp/esp_cam_ctlr_dvp_cam.c
 +++ b/src/driver_dvp/esp_cam_ctlr_dvp_cam.c
-@@ -136,6 +136,19 @@
+@@ -31,6 +31,18 @@
+ #include "soc/gpio_sig_map.h"
+ #include "esp_private/gdma.h"
+ 
++#if CONFIG_IDF_TARGET_ESP32S3 && CONFIG_SPIRAM
++/* LOCAL PATCH: S3 AHB GDMA can access PSRAM; place the DVP bounce buffer
++ * there to keep internal RAM for tasks/DMA descriptors, and sync the data
++ * cache around CPU reads of that buffer. */
++#include "esp32s3/rom/cache.h"
++#define DVP_DMA_USE_PSRAM       1
++#define DVP_DMA_ALIGN_SIZE      (CONFIG_ESP32S3_DATA_CACHE_LINE_SIZE)
++#else
++#define DVP_DMA_USE_PSRAM       0
++#define DVP_DMA_ALIGN_SIZE      4
++#endif
++
+ #define LCD_CAM_PERIPH_NUM                  (1)
+ 
+ #define DVP_CAM_TASK_STACK_SIZE             (CONFIG_CAM_CTRL_DVP_TASK_STACK_SIZE)
+@@ -120,6 +132,7 @@
+     uint8_t *dma_buffer;                                /*!< DVP cache buffer */
+     size_t dma_buffer_size;                             /*!< DVP cache buffer size */
+     size_t dma_buffer_hsize;                            /*!< DVP cache buffer half size */
++    bool dma_buffer_psram;                              /*!< dma_buffer is in PSRAM (needs cache sync) */
+ 
+     dma_descriptor_t *dma_desc;                         /*!< DVP cache buffer DMA description */
+     size_t dma_desc_size;                               /*!< DVP cache buffer DMA description receive data size per node */
+@@ -136,6 +149,19 @@
  static const char *TAG = "dvp_ext";
  static gpio_num_t s_vsync_io = GPIO_NUM_NC;
  
@@ -20,7 +47,103 @@
  /**
   * @brief Extended function based on "cam_hal_init", plus setting the cam_vs_eof_en field to be 0.
   *
-@@ -881,9 +894,14 @@
+@@ -192,7 +218,7 @@
+  *      - ESP_OK on success
+  *      - Others if failed
+  */
+-static esp_err_t dvp_dma_init(gdma_channel_handle_t *gdma_chan)
++static esp_err_t dvp_dma_init(gdma_channel_handle_t *gdma_chan, bool access_ext_mem)
+ {
+     esp_err_t ret = ESP_OK;
+     gdma_channel_alloc_config_t rx_alloc_config = {0};
+@@ -215,7 +241,7 @@
+ 
+     gdma_transfer_config_t ability = {
+         .max_data_burst_size = DVP_CAM_DMA_SRAM_TRANS_BURST_SIZE,
+-        .access_ext_mem = false,
++        .access_ext_mem = access_ext_mem,
+     };
+     ESP_GOTO_ON_ERROR(gdma_config_transfer(*gdma_chan, &ability), fail0, TAG, "set trans ability failed");
+ 
+@@ -408,6 +434,18 @@
+     return size;
+ }
+ 
++static IRAM_ATTR void dvp_dma_copy_from_buffer(dvp_cam_ctlr_t *ctlr, uint8_t *dst, size_t size)
++{
++    uint8_t *src = DVP_CAM_CUR_BUF(ctlr);
++#if DVP_DMA_USE_PSRAM
++    if (ctlr->dma_buffer_psram) {
++        /* DMA bypasses the data cache; invalidate stale lines before CPU reads. */
++        Cache_Invalidate_Addr((uint32_t)src, (uint32_t)ctlr->dma_buffer_hsize);
++    }
++#endif
++    memcpy(dst, src, size);
++}
++
+ /**
+  * @brief DVP receive V-Sync interrupt interrupt callback function
+  *
+@@ -702,7 +740,7 @@
+                 /* Calculate received data size and check if frame left space is enough */
+ 
+                 if ((trans->received_size + frame_size) < trans->buflen) {
+-                    memcpy(trans->buffer + trans->received_size, DVP_CAM_CUR_BUF(ctlr), frame_size);
++                    dvp_dma_copy_from_buffer(ctlr, trans->buffer + trans->received_size, frame_size);
+                     trans->received_size += frame_size;
+                     ctlr->dma_desc_index = (ctlr->dma_desc_index + 1) % DVP_CAM_BUFFER_COUNT;
+                 } else if ((trans->received_size + frame_size) == trans->buflen) {
+@@ -758,7 +796,7 @@
+                 if ((trans->received_size + frame_size) <= trans->buflen) {
+                     /* Decode received data and update receive data */
+ 
+-                    memcpy(trans->buffer + trans->received_size, DVP_CAM_CUR_BUF(ctlr), frame_size);
++                    dvp_dma_copy_from_buffer(ctlr, trans->buffer + trans->received_size, frame_size);
+                     trans->received_size += frame_size;
+ 
+                     if (ctlr->pic_format_jpeg) {
+@@ -834,7 +872,7 @@
+ {
+     esp_err_t ret;
+     dvp_cam_ctlr_t *ctlr;
+-    size_t buffer_align_size = 4; /**< ESP32-S3 SRAM is 4 bytes aligned */
++    size_t buffer_align_size = DVP_DMA_ALIGN_SIZE;
+     size_t fb_size_in_bytes;
+     size_t dma_buffer_max_size = DVP_CAM_DMA_BUFFER_SIZE;
+ 
+@@ -860,9 +898,30 @@
+     ESP_GOTO_ON_FALSE(ctlr->dma_buffer_hsize > 0, ESP_ERR_INVALID_ARG, fail0, TAG, "invalid argument: dma_buffer_hsize is 0");
+     ctlr->dma_buffer_size = ctlr->dma_buffer_hsize * DVP_CAM_BUFFER_COUNT;
+ 
+-    ctlr->dma_buffer = heap_caps_aligned_alloc(buffer_align_size, ctlr->dma_buffer_size, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
++#if DVP_DMA_USE_PSRAM
++    ctlr->dma_buffer = heap_caps_aligned_alloc(buffer_align_size, ctlr->dma_buffer_size,
++                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
++    ctlr->dma_buffer_psram = (ctlr->dma_buffer != NULL);
++    if (ctlr->dma_buffer == NULL) {
++        ESP_LOGW(TAG, "PSRAM DVP DMA buffer alloc failed, fallback to internal RAM");
++        ctlr->dma_buffer = heap_caps_aligned_alloc(buffer_align_size, ctlr->dma_buffer_size,
++                                                   MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
++    }
++#else
++    ctlr->dma_buffer = heap_caps_aligned_alloc(buffer_align_size, ctlr->dma_buffer_size,
++                                               MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
++#endif
+     ESP_GOTO_ON_FALSE(ctlr->dma_buffer, ESP_ERR_NO_MEM, fail0, TAG, "no mem for CAM DVP DMA receive buffer");
+     memset(ctlr->dma_buffer, 0, ctlr->dma_buffer_size);
++#if DVP_DMA_USE_PSRAM
++    if (ctlr->dma_buffer_psram) {
++        Cache_WriteBack_Addr((uint32_t)ctlr->dma_buffer, (uint32_t)ctlr->dma_buffer_size);
++        Cache_Invalidate_Addr((uint32_t)ctlr->dma_buffer, (uint32_t)ctlr->dma_buffer_size);
++    }
++#endif
++    ESP_LOGI(TAG, "DVP DMA buffer: %u B at %p (%s), align=%u",
++             (unsigned)ctlr->dma_buffer_size, ctlr->dma_buffer,
++             ctlr->dma_buffer_psram ? "PSRAM" : "internal", (unsigned)buffer_align_size);
+ 
+     ctlr->dma_desc_size = config->pic_format_jpeg ? DVP_CAM_JPEG_DMA_DESC_SIZE : DVP_CAM_DMA_DESC_BUFFER_SIZE;
+     ctlr->dma_desc_hcnt = (ctlr->dma_buffer_hsize + ctlr->dma_desc_size - 1) / ctlr->dma_desc_size;
+@@ -881,9 +940,14 @@
      ctlr->fb_size_in_bytes = fb_size_in_bytes;
      ctlr->dvp_fsm = DVP_CAM_FSM_INIT;
  
@@ -38,3 +161,35 @@
  
      /* Initialize DVP V-SYNC interrupt */
  
+@@ -901,7 +965,7 @@
+     };
+     cam_hal_init_ext(&ctlr->hal, &hal_config);
+ 
+-    ESP_GOTO_ON_ERROR(dvp_dma_init(&ctlr->dma_chan), fail4, TAG, "failed to initialize CAM DVP DMA");
++    ESP_GOTO_ON_ERROR(dvp_dma_init(&ctlr->dma_chan, ctlr->dma_buffer_psram), fail4, TAG, "failed to initialize CAM DVP DMA");
+     ESP_GOTO_ON_ERROR(gdma_get_channel_id(ctlr->dma_chan, &ctlr->dma_chan_id), fail5, TAG, "failed to get DMA channel ID");
+ 
+     gdma_rx_event_callbacks_t cbs = {
+@@ -21,6 +21,7 @@
+ #include "freertos/FreeRTOS.h"
++#include "freertos/idf_additions.h"
+ #include "freertos/queue.h"
+@@ -566,7 +620,7 @@
+     /* Step 1: delete DVP receive task */
+ 
+-    vTaskDelete(ctlr->task_handle);
++    vTaskDeleteWithCaps(ctlr->task_handle);
+@@ -926,7 +1044,16 @@
+-    ret = xTaskCreate(dvp_task, DVP_CAM_TASK_NAME, DVP_CAM_TASK_STACK_SIZE, ctlr, DVP_CAM_TASK_PRIORITY, &ctlr->task_handle);
++    /* LOCAL PATCH: 真机内部 RAM 紧张时 3KB 栈建不起来（ESP_ERR_NO_MEM=257）。
++     * dvp_task 只做 PSRAM/帧缓冲拷贝与回调，不访问 NVS/Flash，栈优先放 PSRAM；
++     * 失败回退内部 RAM，仍失败则按原路径返回 ESP_ERR_NO_MEM 由上层降级。 */
++    ret = xTaskCreateWithCaps(dvp_task, DVP_CAM_TASK_NAME, DVP_CAM_TASK_STACK_SIZE,
++                              ctlr, DVP_CAM_TASK_PRIORITY, &ctlr->task_handle,
++                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if (ret != pdPASS) {
++        ret = xTaskCreateWithCaps(dvp_task, DVP_CAM_TASK_NAME, DVP_CAM_TASK_STACK_SIZE,
++                                  ctlr, DVP_CAM_TASK_PRIORITY, &ctlr->task_handle,
++                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    }
+     ESP_GOTO_ON_FALSE(ret == pdPASS, ESP_ERR_NO_MEM, fail6, TAG, "failed to create DVP task");

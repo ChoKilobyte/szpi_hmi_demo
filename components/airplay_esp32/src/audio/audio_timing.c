@@ -5,12 +5,18 @@
 #include "audio_timing.h"
 
 #include "audio_output.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "ntp_clock.h"
 #include "ptp_clock.h"
 
-#define DEFAULT_BUFFER_LATENCY_US 2000 // 2ms startup jitter buffer
+// Startup prefill target for normal (non-quick_start) playout: ~150 ms of PCM
+// before releasing on schedule (~19 x 352-sample frames at 44.1 kHz). The old
+// 2 ms value collapsed to MIN_STARTUP_FRAMES (4 frames, ~32 ms), which offered
+// almost no jitter margin at stream start; 1.9 s depths seen in logs are the
+// sender's pre-buffer backlog, not this prefill gate.
+#define DEFAULT_BUFFER_LATENCY_US 150000
 // Additional pipeline latency to account for task scheduling, I2S write
 // blocking, and resampler processing.  Without this, frames pass the
 // timing check "on time" but actually exit the speaker several ms later.
@@ -90,6 +96,29 @@
 // realistic depth will never hit it, short enough to detect a genuinely stuck
 // or invalid anchor in a few seconds.
 #define MAX_CONSECUTIVE_EARLY 50
+
+// Anchor hysteresis/debounce. Small RTP->network-time mapping shifts are pure
+// anchor/network jitter; re-writing the anchor for them shifts target_ns of
+// pending/in-flight frames and causes repeated "Anchor set" -> "First early"
+// -> silence cycles. Larger persistent shifts must repeat consistently across
+// multiple candidates before being applied.
+#define ANCHOR_PERIODIC_IGNORE_US      15000
+#define ANCHOR_NONDUPLICATE_IGNORE_US  12000
+#define ANCHOR_CAND_TOLERANCE_US       8000
+#define ANCHOR_MIN_REANCHOR_INTERVAL_US 3000000LL
+
+static int64_t mapping_shift_us(const audio_timing_t *timing,
+                                const audio_format_t *format,
+                                uint64_t ref_network_time_ns,
+                                uint32_t ref_rtp_time, uint64_t network_time_ns,
+                                uint32_t rtp_time) {
+  int64_t nt_diff_us =
+      ((int64_t)network_time_ns - (int64_t)ref_network_time_ns) / 1000LL;
+  int64_t rtp_diff_us =
+      (int64_t)(int32_t)(rtp_time - ref_rtp_time) * 1000000LL /
+      (int64_t)format->sample_rate;
+  return nt_diff_us - rtp_diff_us;
+}
 
 static const char *TAG = "audio_time";
 // consecutive_early_frames is now a field in audio_timing_t so it resets
@@ -253,7 +282,14 @@ void audio_timing_init(audio_timing_t *timing, size_t pending_capacity) {
   timing->playing = true;
 
   if (pending_capacity > 0) {
-    timing->pending_frame = (uint8_t *)malloc(pending_capacity);
+    timing->pending_frame =
+        (uint8_t *)heap_caps_malloc(pending_capacity,
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!timing->pending_frame) {
+      timing->pending_frame =
+          (uint8_t *)heap_caps_malloc(pending_capacity,
+                                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
     if (timing->pending_frame) {
       timing->pending_frame_capacity = pending_capacity;
     }
@@ -277,6 +313,11 @@ void audio_timing_reset(audio_timing_t *timing) {
 
   timing->playout_started = false;
   timing->anchor_valid = false;
+  timing->sync_mode = 0;
+  timing->last_anchor_change_us = 0;
+  timing->cand_network_time_ns = 0;
+  timing->cand_rtp_time = 0;
+  timing->cand_count = 0;
   timing->pending_valid = false;
   timing->pending_frame_len = 0;
   timing->ready_time_us = 0;
@@ -344,40 +385,99 @@ void audio_timing_set_playout_latency(audio_timing_t *timing,
   timing->playout_latency_samples = latency_samples;
 }
 
-void audio_timing_set_anchor(audio_timing_t *timing,
-                             const audio_format_t *format, uint64_t clock_id,
-                             uint64_t network_time_ns, uint32_t rtp_time) {
+bool audio_timing_set_anchor_ex(audio_timing_t *timing,
+                                const audio_format_t *format, uint64_t clock_id,
+                                uint64_t network_time_ns, uint32_t rtp_time,
+                                bool periodic_sync, bool force) {
   if (!timing || !format) {
-    return;
+    return false;
   }
 
-  (void)clock_id;
+  int64_t now_us = esp_timer_get_time();
+  int64_t now_ns = now_us * 1000LL;
 
-  int64_t now_ns = (int64_t)esp_timer_get_time() * 1000LL;
+  if (!force && timing->anchor_valid && format->sample_rate > 0 &&
+      !(timing->sync_mode != (uint8_t)SYNC_MODE_PTP &&
+        ptp_clock_is_locked())) {
+    int64_t shift_us =
+        mapping_shift_us(timing, format, timing->anchor_network_time_ns,
+                         timing->anchor_rtp_time, network_time_ns, rtp_time);
+    int64_t abs_shift = shift_us < 0 ? -shift_us : shift_us;
+    int64_t ignore_us = periodic_sync ? ANCHOR_PERIODIC_IGNORE_US
+                                      : ANCHOR_NONDUPLICATE_IGNORE_US;
+    if (abs_shift <= ignore_us) {
+      timing->anchor_ignored_count++;
+      return false;
+    }
 
+    // Candidate consistency: compare the candidate against the previous
+    // candidate's mapping (not against the old anchor) so a consistent drift
+    // accumulates while one-off outliers reset the debounce counter.
+    bool consistent = false;
+    if (timing->cand_count > 0) {
+      int64_t cand_diff_us =
+          mapping_shift_us(timing, format, timing->cand_network_time_ns,
+                           timing->cand_rtp_time, network_time_ns, rtp_time);
+      consistent = (cand_diff_us < 0 ? -cand_diff_us : cand_diff_us) <=
+                   ANCHOR_CAND_TOLERANCE_US;
+    }
+    timing->cand_count =
+        consistent ? (uint8_t)(timing->cand_count + 1) : 1;
+    timing->cand_network_time_ns = network_time_ns;
+    timing->cand_rtp_time = rtp_time;
+
+    uint8_t required = periodic_sync ? 3 : 2;
+    if (timing->cand_count < required) {
+      return false;
+    }
+    if (timing->playout_started &&
+        now_us - timing->last_anchor_change_us <
+            ANCHOR_MIN_REANCHOR_INTERVAL_US) {
+      return false;
+    }
+  }
+
+  bool mid_playback = timing->anchor_valid && timing->playout_started;
   timing->anchor_rtp_time = rtp_time;
   timing->anchor_network_time_ns = network_time_ns;
   timing->anchor_local_time_ns = now_ns;
   timing->ptp_locked = ptp_clock_is_locked();
+  if (timing->ptp_locked) {
+    timing->sync_mode = (uint8_t)SYNC_MODE_PTP;
+  } else if (ntp_clock_is_locked()) {
+    timing->sync_mode = (uint8_t)SYNC_MODE_NTP;
+  } else {
+    timing->sync_mode = (uint8_t)SYNC_MODE_NONE;
+  }
   timing->anchor_valid = true;
-  timing->late_drop_active = false;
-  timing->late_drop_count = 0;
-  timing->late_drop_started_us = 0;
-  // Reset frame counters so pre-buffered audio after a pause/resume or
-  // track skip does not accumulate into the new anchor's counts.
-  timing->consecutive_early_frames = 0;
+  timing->last_anchor_change_us = now_us;
+  timing->cand_count = 0;
 
-  // Compute lead time: how far in the future this anchor's network timestamp
-  // is relative to now.  Negative means the anchor is already in the past
-  // (normal: the phone pre-buffers and the anchor is 200–800 ms old by the
-  // time we receive it).
+  // Keep counters/playout state across a gentle mid-playback refresh so the
+  // stream neither restarts nor emits another spurious "First early frame".
+  if (!mid_playback) {
+    timing->late_drop_active = false;
+    timing->late_drop_count = 0;
+    timing->late_drop_started_us = 0;
+    timing->consecutive_early_frames = 0;
+  }
+
   int64_t lead_ms = ((int64_t)network_time_ns -
                      (int64_t)(ptp_clock_get_offset_ns() + now_ns)) /
                     1000000LL;
   ESP_LOGI(
       TAG,
-      "Anchor set: rtp=%" PRIu32 " lead=%lld ms ptp_locked=%d quick_start=%d",
-      rtp_time, (long long)lead_ms, timing->ptp_locked, timing->quick_start);
+      "Anchor set: rtp=%" PRIu32 " lead=%lld ms ptp_locked=%d quick_start=%d sync=%d",
+      rtp_time, (long long)lead_ms, timing->ptp_locked, timing->quick_start,
+      (int)timing->sync_mode);
+  return true;
+}
+
+void audio_timing_set_anchor(audio_timing_t *timing,
+                             const audio_format_t *format, uint64_t clock_id,
+                             uint64_t network_time_ns, uint32_t rtp_time) {
+  audio_timing_set_anchor_ex(timing, format, clock_id, network_time_ns, rtp_time,
+                             false, true);
 }
 
 void audio_timing_set_playing(audio_timing_t *timing, bool playing) {
@@ -446,13 +546,9 @@ size_t audio_timing_read(audio_timing_t *timing, audio_buffer_t *buffer,
     }
   }
 
-  // Determine sync mode: PTP (AirPlay 2), NTP (AirPlay 1), or local fallback
-  sync_mode_t sync_mode = SYNC_MODE_NONE;
-  if (ptp_clock_is_locked()) {
-    sync_mode = SYNC_MODE_PTP;
-  } else if (ntp_clock_is_locked()) {
-    sync_mode = SYNC_MODE_NTP;
-  }
+  // Use the clock domain fixed at anchor acceptance; transient PTP lock
+  // flicker must not switch target_ns between network-time and local-time.
+  sync_mode_t sync_mode = (sync_mode_t)timing->sync_mode;
 
   // Keep the playout task bounded.  Stale frames are still drained in batches,
   // but a single call may spend at most ~1.5 ms here.  The RTP gate in the

@@ -10,19 +10,18 @@
 /**
  * Priority of the playback task in every output backend.
  *
- * It MUST outrank every audio source task (realtime UDP receiver = 8,
- * control receiver = 7, buffered TCP reader = 5) because the source tasks
- * are pinned to the same core.  A source task that outranks playback starves
- * it during a receive burst; the DMA ring (~46 ms) then runs dry and
- * auto_clear emits silence, so wall-clock advances while no audio is
- * consumed and the playout position slips permanently late.  That was the
- * mechanism behind the realtime-stream drift in issue #122 — the buffered
- * path was unaffected only because its reader task sits at priority 5.
+ * It MUST outrank every audio source task and the lwIP tcpip task (prio 18):
+ * realtime UDP receiver = 14, buffered TCP reader = 12, control receiver = 10,
+ * all pinned to the same core as playback.  A source task that outranks
+ * playback starves it during a receive burst; the DMA ring (~52 ms at
+ * 6x384/44.1kHz) then runs dry and auto_clear emits silence.  Sitting above
+ * lwIP (18) also prevents network RX bursts from delaying DMA refills by
+ * >30 ms, while staying below the Wi-Fi driver task (~23).
  *
  * Playback cannot starve the sources in return: it blocks on the DMA write
  * for all but a few hundred microseconds of each ~8 ms frame period.
  */
-#define AUDIO_PLAYBACK_TASK_PRIORITY 9
+#define AUDIO_PLAYBACK_TASK_PRIORITY 19
 
 /**
  * Output channel mode. LEFT/RIGHT route the chosen source channel to both
@@ -44,7 +43,7 @@ esp_err_t audio_output_init(void);
 /**
  * Start the audio playback task.
  */
-void audio_output_start(void);
+esp_err_t audio_output_start(void);
 
 /**
  * Flush output buffers (clears stale audio on pause/seek).

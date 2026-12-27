@@ -7,6 +7,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 
 #include "airplay_tasks.h"
@@ -222,7 +223,7 @@ static void ntp_task(void *pvParameters) {
   }
 
   ntp.task_handle = NULL;
-  vTaskDelete(NULL);
+  vTaskDeleteWithCaps(NULL);
 }
 
 static bool ntp_wait_for_task_stopped(int timeout_ticks) {
@@ -280,9 +281,15 @@ esp_err_t ntp_clock_start_client(uint32_t remote_ip, uint16_t remote_port) {
   ntp.running = true;
 
   ntp.task_handle = NULL;
-  BaseType_t task_ret = xTaskCreatePinnedToCore(ntp_task, "ntp_clock", NTP_STACK_SIZE,
-                                                NULL, 5, &ntp.task_handle,
-                                                AIRPLAY_AUDIO_CORE);
+  BaseType_t task_ret = xTaskCreatePinnedToCoreWithCaps(
+      ntp_task, "ntp_clock", NTP_STACK_SIZE, NULL, 5, &ntp.task_handle,
+      AIRPLAY_AUDIO_CORE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (task_ret != pdPASS || ntp.task_handle == NULL) {
+    ESP_LOGW(TAG, "ntp_clock PSRAM 栈创建失败，回退内部 RAM");
+    task_ret = xTaskCreatePinnedToCoreWithCaps(
+        ntp_task, "ntp_clock", NTP_STACK_SIZE, NULL, 5, &ntp.task_handle,
+        AIRPLAY_AUDIO_CORE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  }
   AIRPLAY_TASK_LOG("ntp_clock", AIRPLAY_AUDIO_CORE, 5);
   if (task_ret != pdPASS || ntp.task_handle == NULL) {
     ESP_LOGE(TAG, "Failed to create NTP task");

@@ -1,5 +1,7 @@
 ## IDF Component Manager Manifest File
 dependencies:
+  espressif/libsodium: "1.0.22~1"         # Ed25519 manifest verify + streaming SHA-256
+  joltwallet/littlefs: "1.23.4"          # LittleFS on internal Flash assets partition (locked)
   lvgl/lvgl: "~8.3.0"                       # UI 框架
   espressif/esp_lvgl_port: "~1.4.0"         # LVGL 接口（单任务绘制 + 锁）
   espressif/esp_lcd_touch_ft5x06: "~1.0.7"  # 触摸屏驱动
@@ -17,6 +19,8 @@ dependencies:
   ## 语音 AI 链路（《架构_语音AI链路》DSH-11）：显式声明直接依赖并锁定与 AirPlay 相容版本。
   ## 使用 Opus encoder（上传）与 WAV simple decoder（TTS 播放）。
   espressif/esp_audio_codec: "2.6.2"
+  ## WakeNet 唤醒词：2.4.x 起支持 IDF v6.0，且不引入 2.5+ 的 esp-dl 依赖
+  espressif/esp-sr: "2.4.7"
   ## Required IDF version
   idf:
     version: ">=5.3"

@@ -10,6 +10,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "linux/videodev2.h"
 
@@ -20,8 +21,19 @@
 #include "esp32_s3_szp.h"
 #include "als_algorithm.h"
 #include "als_camera.h"
+#include "psram_task.h"
 
 static const char *TAG = "als_camera";
+
+static void camera_log_mem(const char *stage)
+{
+    ESP_LOGI(TAG, "[mem] %s: internal free=%u largest=%u, PSRAM free=%u largest=%u",
+             stage,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+}
 
 #define ALS_VIDEO_DEV       "/dev/video2"   /* ESP_VIDEO_DVP_DEVICE_ID = 2 */
 #define ALS_BUFFER_COUNT    2
@@ -124,23 +136,6 @@ static esp_err_t camera_read_pid(uint16_t *pid)
     return err;
 }
 
-static esp_err_t camera_deinit_video(void)
-{
-    if (!s_inited) {
-        return ESP_OK;
-    }
-
-    esp_err_t err = esp_video_deinit_with_flags(ESP_VIDEO_INIT_FLAGS_DVP);
-    if (err == ESP_OK) {
-        s_inited = false;
-    } else {
-        /* 保留 s_inited：下次只重试释放，绝不在半初始化状态上二次 esp_video_init。 */
-        ESP_LOGW(TAG, "esp_video deinit: %s（保留初始化状态，稍后重试）",
-                 esp_err_to_name(err));
-    }
-    return err;
-}
-
 /* 停流并释放 V4L2 缓冲。只在挂起/初始化失败路径调用；正常采样之间流保持
  * 常驻，避免每次 STREAMON 都重新创建 DVP 控制器并重复安装 GPIO ISR。 */
 static void camera_stop_stream(void)
@@ -184,7 +179,10 @@ static void camera_release(void)
         s_fd = -1;
     }
     s_diag.ready = false;
-    (void)camera_deinit_video();
+    /* 不调用 esp_video_deinit_with_flags()：它会 unregister /dev/video2，
+     * 在 ESP-IDF v6.0.1 的 VFS 表中留下 NULL 空槽；之后任何 select()
+     * （例如 TCP connect）都会在 esp_vfs_select() 解引用 vfs->offset
+     * (NULL+0xc) 导致 LoadProhibited。保持 esp_video 设备注册到进程结束。 */
 }
 
 /* 选择 esp_cam_sensor 官方格式表中的 QVGA 320x240 Gray8。
@@ -303,6 +301,8 @@ static esp_err_t camera_start_stream(void)
     if (ioctl(s_fd, VIDIOC_REQBUFS, &req) != 0 || req.count < 1) {
         s_diag.alloc_fail++;
         s_diag.errors++;
+        ESP_LOGW(TAG, "VIDIOC_REQBUFS 失败: errno=%d", errno);
+        camera_log_mem("DVP REQBUFS failed");
         return ESP_ERR_NO_MEM;   /* 缓冲分配失败：不回退内部 RAM */
     }
     s_buffers_requested = true;
@@ -320,6 +320,7 @@ static esp_err_t camera_start_stream(void)
         void *p = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, s_fd, b.m.offset);
         if (p == MAP_FAILED || p == NULL) {
             s_diag.alloc_fail++;
+            camera_log_mem("DVP mmap failed");
             camera_stop_stream();
             return ESP_ERR_NO_MEM;
         }
@@ -332,6 +333,8 @@ static esp_err_t camera_start_stream(void)
     }
 
     if (ioctl(s_fd, VIDIOC_STREAMON, &type) != 0) {
+        ESP_LOGW(TAG, "VIDIOC_STREAMON 失败: errno=%d（DVP 控制器/任务创建失败）", errno);
+        camera_log_mem("DVP STREAMON failed");
         camera_stop_stream();
         return ESP_FAIL;
     }
@@ -347,28 +350,17 @@ esp_err_t als_camera_init(void)
         return ESP_OK;
     }
 
+    camera_log_mem("camera init start");
     esp_err_t err = ESP_OK;
 
-    /* 半挂起态（esp_video 已初始化、fd 已关）：先释放；deinit 失败就保持
-     * 原状等待下次重试，绝不对已初始化的 DVP 再调用一次 esp_video_init。 */
+    /* 半挂起态（esp_video 已初始化、fd 已关）：只释放流并关闭 fd，
+     * 保留 esp_video 设备与 VFS 注册，避免 VFS NULL 空槽。 */
     camera_stop_stream();
-    if (s_inited) {
-        err = camera_deinit_video();
-        if (err != ESP_OK) {
-            camera_power_off();
-            return err;
-        }
-    }
     if (s_fd >= 0) {
         close(s_fd);
         s_fd = -1;
     }
     s_diag.ready = false;
-
-    camera_power_off();
-    vTaskDelay(pdMS_TO_TICKS(20));
-    dvp_pwdn(0);
-    vTaskDelay(pdMS_TO_TICKS(30));
 
     const esp_video_init_dvp_config_t dvp_cfg = {
         .sccb_config = {
@@ -393,13 +385,24 @@ esp_err_t als_camera_init(void)
     };
     const esp_video_init_config_t cfg = { .dvp = &dvp_cfg };
 
-    err = esp_video_init_with_flags(&cfg, ESP_VIDEO_INIT_FLAGS_DVP);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "esp_video DVP 初始化失败: %s（自动亮度降级）", esp_err_to_name(err));
+    /* 只有在 esp_video 从未初始化时才上电并建立 DVP/VFS 设备；一旦
+     * s_inited=true 就保持上电和传感器配置，后续只重开 /dev/video2。 */
+    if (!s_inited) {
         camera_power_off();
-        return err;
+        vTaskDelay(pdMS_TO_TICKS(20));
+        dvp_pwdn(0);
+        vTaskDelay(pdMS_TO_TICKS(30));
+
+        camera_log_mem("camera esp_video init");
+        err = esp_video_init_with_flags(&cfg, ESP_VIDEO_INIT_FLAGS_DVP);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "esp_video DVP 初始化失败: %s（自动亮度降级）", esp_err_to_name(err));
+            camera_log_mem("camera esp_video init failed");
+            camera_power_off();
+            return err;
+        }
+        s_inited = true;
     }
-    s_inited = true;
 
     /* PID 复读放在 esp_video 初始化之后：此时 XCLK 已由 LCD_CAM 输出，
      * 传感器 SCCB 才可靠。esp_video 的 detect 已经匹配过 PID，这里只做诊断，
@@ -418,28 +421,29 @@ esp_err_t als_camera_init(void)
     if (fd < 0) {
         ESP_LOGW(TAG, "打开 %s 失败: errno=%d", ALS_VIDEO_DEV, errno);
         camera_release();
-        camera_power_off();
         return ESP_FAIL;
     }
     s_fd = fd;
 
     err = camera_select_qvga_format(fd);
     if (err != ESP_OK) {
+        camera_log_mem("camera format failed");
         camera_release();
-        camera_power_off();
         return err;
     }
 
+    camera_log_mem("camera stream start");
     err = camera_start_stream();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "建立常驻 DVP 流失败: %s（自动亮度降级）", esp_err_to_name(err));
+        camera_log_mem("camera stream start failed");
         camera_release();
-        camera_power_off();
         return err;
     }
 
     s_diag.reinits++;
     s_diag.ready = true;
+    camera_log_mem("camera ready");
     return ESP_OK;
 }
 
@@ -662,11 +666,12 @@ esp_err_t als_camera_suspend(bool deep)
         close(s_fd);
         s_fd = -1;
     }
-    if (deep) {
-        /* deinit 失败时保留 s_inited，由下一次 init 先重试释放，避免二次 init。 */
-        (void)camera_deinit_video();
+    if (deep && !s_inited) {
         camera_power_off();
     }
+    /* 注意：即使 deep=true 也不调用 esp_video_deinit_with_flags()。
+     * 一旦 esp_video 已初始化，设备与 VFS 注册保留到进程结束；断电
+     * 会复位传感器寄存器，也会触发 VFS unregister 留下 NULL 空槽。 */
     s_diag.ready = false;
     return ESP_OK;
 }
@@ -773,10 +778,10 @@ esp_err_t als_camera_service_start(void)
         return ESP_ERR_NO_MEM;
     }
 
-    BaseType_t ok = xTaskCreatePinnedToCore(camera_service_task, "als_cam",
-                                            ALS_CAM_TASK_STACK, NULL,
-                                            ALS_CAM_TASK_PRIO, &s_cam_task,
-                                            ALS_CAM_TASK_CORE);
+    BaseType_t ok = hmi_task_create_psram(camera_service_task, "als_cam",
+                                          ALS_CAM_TASK_STACK, NULL,
+                                          ALS_CAM_TASK_PRIO, &s_cam_task,
+                                          ALS_CAM_TASK_CORE);
     if (ok != pdPASS) {
         vQueueDelete(s_cmd_q);
         vQueueDelete(s_res_q);
@@ -786,7 +791,7 @@ esp_err_t als_camera_service_start(void)
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGI(TAG, "als_cam 任务启动: core=%d prio=%d stack=%d (所有摄像头 IO 在此串行执行)",
+    ESP_LOGI(TAG, "als_cam 任务启动: core=%d prio=%d stack=%d(psram) (所有摄像头 IO 在此串行执行)",
              ALS_CAM_TASK_CORE, ALS_CAM_TASK_PRIO, ALS_CAM_TASK_STACK);
     return ESP_OK;
 }

@@ -221,7 +221,9 @@ void dvp_pwdn(uint8_t level);
 #define BSP_LCD_RST           (GPIO_NUM_NC)
 #define BSP_LCD_BACKLIGHT     (GPIO_NUM_42)  
 
-#define BSP_LCD_DRAW_BUF_HEIGHT    (12)
+/* 6 行 × 320 × 2B = 3.84KB/块，双缓冲合计 7.68KB 内部 DMA RAM。
+ * 12 行双缓冲要 15.36KB，真机内部 RAM 最紧时连 4KB 任务栈都建不起来。 */
+#define BSP_LCD_DRAW_BUF_HEIGHT    (6)
 
 esp_err_t bsp_display_brightness_init(void);
 esp_err_t bsp_display_brightness_set(int brightness_percent);
