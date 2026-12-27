@@ -67,10 +67,16 @@ static const char *TAG = "voice_ai";
 #define VOICE_RAW_CHUNK_BYTES   (VOICE_BLOCK_FRAMES * VOICE_RAW_CH_SAMPLES * sizeof(int16_t))
 #define VOICE_FRAME_PCM_BYTES   (VOICE_FRAME_SAMPLES * sizeof(int16_t))
 #define VOICE_MIN_SAMPLES       1600            /* 100 ms */
-#define VOICE_MAX_CAPTURE_MS    10000
-#define VOICE_NO_SPEECH_MS      4000
-#define VOICE_HANGOVER_MS       1500
-#define VOICE_MIN_SPEECH_MS     2000
+#define VOICE_MAX_CAPTURE_MS    10000           /* 最大录音时长 10s 兜底 */
+#define VOICE_NO_SPEECH_MS      3000            /* 前 3s 无人声取消本轮回 IDLE */
+#define VOICE_NO_SPEECH_WARN_MS 1500            /* 前 1.5s 无人声打诊断日志 */
+#define VOICE_HANGOVER_MS       800             /* 连续静音 800ms（700-900ms）判停 */
+#define VOICE_MIN_SPEECH_MS     400             /* VAD 判停所需最短录音时长 */
+#define VAD_FLOOR_LEARN_MS      300             /* 前 300ms 估算环境底噪 */
+#define VAD_FLOOR_LEARN_BLOCKS  (VAD_FLOOR_LEARN_MS / 20)
+#define VAD_SPEECH_MULT         2.5f
+#define VAD_SILENCE_MULT        1.5f
+#define VAD_ABS_SILENCE_MIN     150.0f          /* 绝对静音下限（低于 VAD_MIN_LEVEL 形成迟滞） */
 #define VOICE_DING_WAIT_MS      320
 #define VOICE_OPUS_SLOTS        4
 #define VOICE_SLOT_DATA_MAX     4096
@@ -152,6 +158,8 @@ typedef struct {
     uint16_t ch_rms[4];
     int16_t ch_dc[4];
     uint32_t ch_clip[4];
+    uint32_t avg_speech_rms;
+    uint32_t noise_floor_rms;
 } cap_done_t;
 
 typedef struct {
@@ -721,6 +729,31 @@ static void sort_u32(uint32_t *a, int n)
     }
 }
 
+static void sort_f32(float *a, int n)
+{
+    for (int i = 1; i < n; i++) {
+        float v = a[i];
+        int j = i - 1;
+        while (j >= 0 && a[j] > v) {
+            a[j + 1] = a[j];
+            j--;
+        }
+        a[j + 1] = v;
+    }
+}
+
+static const char *cap_end_reason_str(uint8_t reason, bool manual)
+{
+    switch (reason) {
+    case CAP_END_VAD: return "VAD静音结束";
+    case CAP_END_MAX: return "最大时长";
+    case CAP_END_STOPPED: return manual ? "手动结束" : "外部停止";
+    case CAP_END_NO_SPEECH: return "超时无人声";
+    case CAP_END_TOO_SHORT: return "录音过短";
+    default: return "异常结束";
+    }
+}
+
 static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
                             uint8_t *opus_out)
 {
@@ -794,12 +827,20 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
     uint32_t ch_peak[4] = {0, 0, 0, 0};
     uint32_t ch_clip[4] = {0, 0, 0, 0};
 
-    float noise_floor = 150.0f;
-    float noise_acc = 0.0f;
+    float learn_rms[VAD_FLOOR_LEARN_BLOCKS];
+    float noise_floor = 0.0f;
     int noise_blocks = 0;
+    bool floor_ready = false;
+    float speech_thresh = (float)CONFIG_HMI_VOICE_VAD_MIN_LEVEL;
+    float silence_thresh = VAD_ABS_SILENCE_MIN;
     bool speech_started = false;
+    int speech_votes = 0;
+    double speech_rms_sum = 0.0;
+    uint32_t speech_rms_blocks = 0;
     int64_t last_speech_ms = now_ms();
     int64_t cap_start_ms = now_ms();
+    int64_t last_vad_log_ms = cap_start_ms;
+    bool no_speech_warn_logged = false;
     bool stack_hwm_1s_logged = false;
 
     if (auto_slot) {
@@ -893,35 +934,58 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
         }
 
         float rms = sqrtf((float)sel_sq / (float)VOICE_BLOCK_FRAMES);
-        float thresh;
-        if (noise_blocks < 10) {
-            noise_acc += rms;
-            noise_blocks++;
-            if (noise_blocks == 10) {
-                noise_floor = noise_acc / 10.0f;
+        (void)zc;
+        if (!floor_ready) {
+            learn_rms[noise_blocks++] = rms;
+            if (noise_blocks >= VAD_FLOOR_LEARN_BLOCKS) {
+                float tmp[VAD_FLOOR_LEARN_BLOCKS];
+                memcpy(tmp, learn_rms, sizeof(tmp));
+                sort_f32(tmp, VAD_FLOOR_LEARN_BLOCKS);
+                /* 取 10 分位并约束不偏离最低块 1.3 倍，兼容起录即说话的场景 */
+                float p10 = tmp[(VAD_FLOOR_LEARN_BLOCKS * 10) / 100];
+                noise_floor = p10 < tmp[0] * 1.3f ? p10 : tmp[0] * 1.3f;
                 if (noise_floor < 40.0f) noise_floor = 40.0f;
-                if (noise_floor > 500.0f) noise_floor = 500.0f;
+                floor_ready = true;
+                speech_thresh = noise_floor * VAD_SPEECH_MULT;
+                if (speech_thresh < (float)CONFIG_HMI_VOICE_VAD_MIN_LEVEL) {
+                    speech_thresh = (float)CONFIG_HMI_VOICE_VAD_MIN_LEVEL;
+                }
+                silence_thresh = noise_floor * VAD_SILENCE_MULT;
+                if (silence_thresh < VAD_ABS_SILENCE_MIN) silence_thresh = VAD_ABS_SILENCE_MIN;
+                if (silence_thresh >= speech_thresh) silence_thresh = speech_thresh * 0.6f;
+                ESP_LOGI(TAG, "VAD 底噪学习完成 slot=%d floor=%.0f speech_th=%.0f silence_th=%.0f",
+                         slot, (double)noise_floor, (double)speech_thresh, (double)silence_thresh);
             }
         }
-        thresh = noise_floor * 1.8f + 100.0f;
-        if (thresh < (float)CONFIG_HMI_VOICE_VAD_MIN_LEVEL) {
-            thresh = (float)CONFIG_HMI_VOICE_VAD_MIN_LEVEL;
-        }
-        if (thresh > (float)CONFIG_HMI_VOICE_VAD_MAX_LEVEL) {
-            thresh = (float)CONFIG_HMI_VOICE_VAD_MAX_LEVEL;
-        }
-        bool is_speech = false;
-        if (CONFIG_HMI_VOICE_VAD_ENABLE) {
-            float zcr = (float)zc / (float)VOICE_BLOCK_FRAMES;
-            is_speech = (rms >= thresh && zcr < 0.65f);
-            if (is_speech) {
-                speech_started = true;
+        if (CONFIG_HMI_VOICE_VAD_ENABLE && floor_ready) {
+            if (rms >= speech_thresh) {
+                if (++speech_votes >= 2) {
+                    speech_started = true;
+                }
+            } else if (rms < silence_thresh) {
+                speech_votes = 0;
+            }
+            if (speech_started && rms >= silence_thresh) {
                 last_speech_ms = now_ms();
-            } else if (noise_blocks >= 10 && rms < thresh && rms < noise_floor * 1.5f) {
+                speech_rms_sum += rms;
+                speech_rms_blocks++;
+            } else if (speech_votes > 0 && rms >= speech_thresh) {
+                last_speech_ms = now_ms();
+                speech_rms_sum += rms;
+                speech_rms_blocks++;
+            } else if (!speech_started && rms < silence_thresh) {
                 noise_floor = noise_floor * 0.98f + rms * 0.02f;
                 if (noise_floor < 40.0f) noise_floor = 40.0f;
-                if (noise_floor > 600.0f) noise_floor = 600.0f;
+                speech_thresh = noise_floor * VAD_SPEECH_MULT;
+                if (speech_thresh < (float)CONFIG_HMI_VOICE_VAD_MIN_LEVEL) {
+                    speech_thresh = (float)CONFIG_HMI_VOICE_VAD_MIN_LEVEL;
+                }
+                silence_thresh = noise_floor * VAD_SILENCE_MULT;
+                if (silence_thresh < VAD_ABS_SILENCE_MIN) silence_thresh = VAD_ABS_SILENCE_MIN;
+                if (silence_thresh >= speech_thresh) silence_thresh = speech_thresh * 0.6f;
             }
+        } else if (!CONFIG_HMI_VOICE_VAD_ENABLE) {
+            last_speech_ms = now_ms();
         }
         if ((block_idx & 1) == 0) {
             int level = (int)(rms * 100.0f / 3000.0f);
@@ -952,8 +1016,21 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
             fill = 0;
         }
 
-        /* 3) 端点检测：4s 无语音 / 10s 上限 / 1.5s hangover（最短录满 2s，VAD 可关）。 */
+        /* 3) 端点检测：3s 无人声取消 / 10s 上限 / 800ms 静音 hangover（VAD 可关）。 */
         int64_t now = now_ms();
+        if (now - last_vad_log_ms >= 500) {
+            last_vad_log_ms = now;
+            ESP_LOGI(TAG, "[VAD] t=%lldms rms=%.0f floor=%.0f sp_th=%.0f sil_th=%.0f started=%d silent_ms=%lld",
+                     (long long)(now - cap_start_ms), (double)rms, (double)noise_floor,
+                     (double)speech_thresh, (double)silence_thresh,
+                     (int)speech_started, (long long)(now - last_speech_ms));
+        }
+        if (!no_speech_warn_logged && !speech_started &&
+            now - cap_start_ms >= VOICE_NO_SPEECH_WARN_MS) {
+            no_speech_warn_logged = true;
+            ESP_LOGW(TAG, "录音前 %dms 未检测到人声 gen=%u rms=%.0f sp_th=%.0f",
+                     VOICE_NO_SPEECH_WARN_MS, (unsigned)gen, (double)rms, (double)speech_thresh);
+        }
         if (!stack_hwm_1s_logged && now - cap_start_ms >= 1000) {
             stack_hwm_1s_logged = true;
             ESP_LOGI(TAG, "[stack] 录音 1s HWM：voice_cap=%u B voice_sess=%u B",
@@ -999,6 +1076,8 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
     }
 
     done.reason = (uint8_t)end_reason;
+    done.avg_speech_rms = speech_rms_blocks > 0 ? (uint32_t)(speech_rms_sum / speech_rms_blocks) : 0;
+    done.noise_floor_rms = (uint32_t)noise_floor;
     done.total_samples = total_samples;
     done.bytes = (uint32_t)bytes_total;
     done.enc_avg_us = done.enc_count ? (uint32_t)(enc_sum_us / done.enc_count) : 0;
@@ -1023,6 +1102,13 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
         done.ch_dc[ch] = (int16_t)dc;
         done.ch_clip[ch] = ch_clip[ch];
     }
+    ESP_LOGI(TAG, "录音段结束 gen=%u 原因=%s(reason=%u) 起止_ms=%lld-%lld 时长=%ums "
+             "平均语音RMS=%u 底噪floor=%u frames=%u bytes=%u mic_slot=%d",
+             (unsigned)gen, cap_end_reason_str((uint8_t)end_reason, s_cap_stop && end_reason == CAP_END_STOPPED),
+             (unsigned)end_reason, (long long)cap_start_ms, (long long)now_ms(),
+             (unsigned)(total_samples * 1000 / VOICE_RATE_HZ),
+             (unsigned)done.avg_speech_rms, (unsigned)done.noise_floor_rms,
+             (unsigned)done.frames, (unsigned)done.bytes, slot);
     if (end_reason == CAP_END_STOPPED || end_reason == CAP_END_VAD ||
         end_reason == CAP_END_MAX) {
         ESP_LOGI(TAG, "采集统计 gen=%u reason=%u ms=%u samples=%u frames=%u dtx=%u bytes=%u "
@@ -1033,10 +1119,6 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
                  (unsigned)done.dtx_skipped, (unsigned)done.bytes,
                  (unsigned)done.enc_avg_us, (unsigned)done.enc_p99_us,
                  (unsigned)done.enc_max_us, slot);
-    } else {
-        ESP_LOGW(TAG, "采集结束 gen=%u reason=%u samples=%u frames=%u",
-                 (unsigned)gen, (unsigned)end_reason,
-                 (unsigned)total_samples, (unsigned)done.frames);
     }
     if (samples_per_ch > 0) {
         ESP_LOGI(TAG, "raw四路审计 gen=%u slot=%d 峰值=[%u,%u,%u,%u] RMS=[%u,%u,%u,%u] "
@@ -1975,8 +2057,8 @@ static void run_capture_phase(void)
         if (cap_done) {
             break;
         }
-        if (now_ms() - s_capture_start_ms > 7000) {
-            ESP_LOGE(TAG, "采集任务 7s 未返回完成事件，强制失败");
+        if (now_ms() - s_capture_start_ms > VOICE_MAX_CAPTURE_MS + 3000) {
+            ESP_LOGE(TAG, "采集任务超过最大时长+3s 仍未返回完成事件，强制失败");
             emit_failed("录音失败");
             session_teardown(true, true);
             return;
@@ -2064,13 +2146,10 @@ static void run_capture_phase(void)
         session_teardown(true, true);
         return;
     }
-    if (s_manual_end) {
-        ESP_LOGI(TAG, "手动 PTT 结束录音 gen=%u", (unsigned)s_gen);
-    } else if (done.reason == CAP_END_VAD) {
-        ESP_LOGI(TAG, "VAD %dms hangover 结束录音 gen=%u", VOICE_HANGOVER_MS, (unsigned)s_gen);
-    } else if (done.reason == CAP_END_MAX) {
-        ESP_LOGI(TAG, "达到 5s 录音上限自动结束 gen=%u", (unsigned)s_gen);
-    }
+    ESP_LOGI(TAG, "录音结束汇总 gen=%u 原因=%s 平均语音RMS=%u 底噪floor=%u 时长_ms=%lld frames=%u",
+             (unsigned)s_gen, cap_end_reason_str(done.reason, s_manual_end),
+             (unsigned)done.avg_speech_rms, (unsigned)done.noise_floor_rms,
+             (long long)(now_ms() - s_capture_start_ms), (unsigned)done.frames);
 
     if (s_session_sent_frames == 0) {
         ESP_LOGW(TAG, "无有效 Opus 帧可上传（DTX 全静音），不发送 stt_end");

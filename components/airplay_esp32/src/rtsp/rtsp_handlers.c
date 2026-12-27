@@ -1753,12 +1753,13 @@ static void handle_pause(int socket, rtsp_conn_t *conn,
 
   ESP_LOGI(TAG, "PAUSE received");
 
-  // Stop the audio consumer but leave the buffer filling.  The phone will
-  // send a fresh SETRATEANCHORTIME (rate=1) anchor on resume that re-aligns
-  // the buffered frames to the correct wall-clock position.
+  // Stop the consumer and flush decoded PCM immediately, then stop I2S/DMA
+  // writes and reset the DMA ring on the RTSP task (do not wait for the async
+  // UI/main-task event to silence the speaker).  Anchor is kept for resume.
   audio_receiver_pause();
-  audio_output_flush();
+  audio_output_pause();
   conn->stream_paused = true;
+  rtsp_events_emit(RTSP_EVENT_PAUSED, NULL);
 
   rtsp_send_ok(socket, conn, req->cseq);
 }
@@ -1944,11 +1945,12 @@ static void handle_setrateanchortime(int socket, rtsp_conn_t *conn,
 
   if (rate == 0.0) {
     ESP_LOGI(TAG, "SETRATEANCHORTIME: rate=0 -> PAUSING");
-    // Mute the DAC first via the synchronous event so audio stops now.
+    // Stop consumer + flush decoded PCM + reset I2S DMA synchronously before
+    // emitting the async UI event (which also restores local 16 kHz output).
+    audio_receiver_pause();
+    audio_output_pause();
     rtsp_events_emit(RTSP_EVENT_PAUSED, NULL);
     conn->stream_paused = true;
-    audio_receiver_pause();
-    audio_output_flush();
   } else {
     ESP_LOGI(TAG, "SETRATEANCHORTIME: rate=%.1f -> RESUMING (was_paused=%d)",
              rate, conn->stream_paused);

@@ -240,10 +240,14 @@ static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiv
 
   /* 状态判断必须串行化；暂停后的会话结束仍要补做接收缓冲清场。 */
   if (playback_active == active && (active || playback_stopped)) {
-    if (!active && flush_receiver) {
-      audio_receiver_flush();
-      audio_resample_reset();
-      output_cursor_reset();
+    if (!active) {
+      if (flush_receiver) {
+        audio_receiver_flush();
+        audio_resample_reset();
+        output_cursor_reset();
+      } else {
+        audio_receiver_drop_buffered_frames();
+      }
     }
     xSemaphoreGive(playback_lock);
     return ESP_OK;
@@ -309,6 +313,8 @@ static esp_err_t audio_output_set_active_internal(bool active, bool flush_receiv
       }
       if (flush_receiver) {
         audio_receiver_flush();
+      } else {
+        audio_receiver_drop_buffered_frames();
       }
       audio_resample_reset();
       output_cursor_reset();
@@ -763,6 +769,7 @@ void audio_output_set_sample_rate(uint32_t rate) {
 }
 
 void audio_output_flush(void) {
+  audio_receiver_drop_buffered_frames();
   flush_requested = true;
 }
 

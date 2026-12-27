@@ -144,25 +144,28 @@ menu "家居智能管家 · 网络配置"
                 默认主麦取 0；设为 -1 时唤醒与录音按短时窗四路 RMS 自动选最强麦。
 
         config HMI_VOICE_VAD_ENABLE
-            bool "启用本地 VAD 端点检测"
+            bool "启用本地自适应 VAD 端点检测"
             default y
             help
-                开启后 1500ms 静音 hangover（且录音满 2000ms）自动结束；
+                前 300ms 估算自适应底噪 floor：语音门限 max(floor*2.5, MIN_LEVEL)，
+                静音门限 max(floor*1.5, 150)，连续静音 800ms（录音满 400ms）自动结束；
+                前 3s 无人声取消回 IDLE，10s 最大录音时长兜底；
                 关闭时退化为再次 PTT 或 10s 上限结束（仍不允许无限录音）。
 
         config HMI_VOICE_VAD_MIN_LEVEL
-            int "VAD 最小 RMS 门限"
+            int "VAD 语音绝对下限 RMS"
             range 50 3000
             default 250
             help
-                噪声底之上再取的门限下限，避免瞬时尖峰误触发。
+                自适应语音门限 max(floor*2.5, MIN_LEVEL) 中的绝对下限。
 
         config HMI_VOICE_VAD_MAX_LEVEL
-            int "VAD 最大 RMS 门限"
+            int "VAD 最大 RMS 门限（兼容保留，自适应模式不封顶）"
             range 500 8000
             default 2500
             help
-                噪声底很高时门限封顶，防止完全无法起录。
+                兼容旧配置保留；自适应 VAD 门限按底噪倍数计算，不再用此值封顶，
+                避免底噪 2162 时门限被封顶到 2500 导致持续误判说话。
     endmenu
 
     menu "摄像头环境光自动亮度"

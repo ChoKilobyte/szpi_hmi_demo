@@ -23,6 +23,7 @@
 #include "network/socket_utils.h"
 
 #define RTP_HEADER_SIZE          12
+#define AUDIO_RTP_PAYLOAD_TYPE   0x60 /* AirPlay realtime audio (PT 96) */
 #define AUDIO_RECV_STACK_SIZE    12288
 #define AUDIO_CTRL_STACK_SIZE    3072
 #define RESEND_WINDOW_BITS       64
@@ -436,7 +437,9 @@ static void realtime_process_datagram(audio_stream_t *stream,
                                       const uint8_t *packet, size_t len) {
   audio_receiver_state_t *state = audio_stream_state(stream);
 
-  state->stats.packets_received++;
+  if (len < 2) {
+    return;
+  }
 
   const uint8_t *rtp_data = packet;
   size_t rtp_len = len;
@@ -448,6 +451,22 @@ static void realtime_process_datagram(audio_stream_t *stream,
   if (is_retransmit) {
     rtp_data += 4;
     rtp_len -= 4;
+  }
+
+  /* Only real audio RTP (PT 0x60) may touch sequence tracking, NACK/drop
+     accounting and the decoder. Sync (0x54), timing/anchor (0x57), feedback
+     and RTCP packets share RTP-shaped headers but live in different
+     sequence/timestamp domains. */
+  if (rtp_len < RTP_HEADER_SIZE || (rtp_data[0] >> 6) != 2 ||
+      (rtp_data[1] & 0x7F) != AUDIO_RTP_PAYLOAD_TYPE) {
+    static int64_t last_non_audio_log_us;
+    int64_t now_us = esp_timer_get_time();
+    if (now_us - last_non_audio_log_us >= 5000000LL) {
+      last_non_audio_log_us = now_us;
+      ESP_LOGD(TAG, "Ignoring non-audio RTP datagram type=0x%02X len=%u",
+               rtp_len >= 2 ? (rtp_data[1] & 0x7F) : 0, (unsigned)rtp_len);
+    }
+    return;
   }
 
   uint16_t seq = 0;
@@ -464,6 +483,7 @@ static void realtime_process_datagram(audio_stream_t *stream,
   if (!track_rtp_sequence(state, seq, is_retransmit)) {
     return;
   }
+  state->stats.packets_received++;
   state->stats.last_timestamp = timestamp;
 
   state->blocks_read++;

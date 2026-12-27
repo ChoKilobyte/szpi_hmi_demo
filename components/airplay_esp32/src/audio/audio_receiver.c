@@ -199,8 +199,14 @@ static void set_anchor_time_internal(uint64_t clock_id,
   }
 
   bool had_pause_snapshot = receiver.paused_rtp_valid;
-  bool force_realign = !receiver.timing.anchor_valid ||
-                       !receiver.timing.playing || had_pause_snapshot;
+  /* Periodic sync packets (0x54 / 0x57) carry sync timestamps that run ahead
+   * of the PCM playout position by several seconds; they must NEVER force a
+   * realign, run seek detection or flush the buffer. */
+  bool force_realign = !periodic_sync &&
+                       (!receiver.timing.anchor_valid ||
+                        !receiver.timing.playing || had_pause_snapshot);
+  int32_t anchor_ref_delta = 0;
+  bool anchor_ref_delta_valid = false;
 
   int sample_rate = receiver.stream->format.sample_rate;
   if (sample_rate <= 0) {
@@ -251,7 +257,7 @@ static void set_anchor_time_internal(uint64_t clock_id,
   // Using the expected position instead, normal resume gives a delta of only
   // the anchor's lead-time offset (< 2 s), while a real track-change or seek
   // gives a huge delta (many minutes).
-  if (!gates_armed && receiver.timing.anchor_valid) {
+  if (!periodic_sync && !gates_armed && receiver.timing.anchor_valid) {
     // Choose reference point for the seek-detection comparison:
     //   - If we have a pause snapshot, use it. The snapshot was taken at the
     //     exact moment the sender said PAUSE, so it reflects the true pause
@@ -293,6 +299,8 @@ static void set_anchor_time_internal(uint64_t clock_id,
     }
     int32_t delta = (int32_t)(rtp_time - reference_rtp);
     int32_t abs_delta = delta < 0 ? -delta : delta;
+    anchor_ref_delta = delta;
+    anchor_ref_delta_valid = true;
     if (abs_delta > seek_threshold) {
       force_realign = true;
       ESP_LOGI(TAG,
@@ -328,34 +336,42 @@ static void set_anchor_time_internal(uint64_t clock_id,
 
   // --- Phase 2: Seek detection from buffer content ----------------------
   //
-  // If stale data managed to enter the buffer (e.g. queued before
-  // seek_flush was called), detect it by comparing the oldest buffered
-  // RTP timestamp against the new anchor.
-  uint32_t oldest_rtp = 0;
-  if (audio_buffer_oldest_timestamp(&receiver.buffer, &oldest_rtp)) {
-    int32_t rtp_ahead = (int32_t)(oldest_rtp - rtp_time);
-    int32_t abs_ahead = rtp_ahead < 0 ? -rtp_ahead : rtp_ahead;
-    if (abs_ahead > seek_threshold) {
-      force_realign = true;
-      ESP_LOGI(TAG,
-               "Seek detected: oldest_rtp=%lu, new anchor rtp=%lu, "
-               "delta=%ld samples (%.1f s) — flushing stale buffer",
-               (unsigned long)oldest_rtp, (unsigned long)rtp_time,
-               (long)rtp_ahead, (float)rtp_ahead / sample_rate);
-      audio_buffer_flush(&receiver.buffer);
-      receiver.timing.playout_started = false;
-      receiver.timing.pending_valid = false;
-      receiver.timing.pending_frame_len = 0;
-      receiver.timing.ready_time_us = 0;
-      receiver.timing.deferred_flush_pending = false;
-      audio_timing_reset_continuity(&receiver.timing);
-      receiver.blocks_read_in_sequence = 0;
-      receiver.timing.quick_start = true;
-      if (!gates_armed) {
-        receiver.discard_before_rtp = rtp_time;
-        receiver.discard_before_rtp_valid = true;
-        receiver.discard_above_rtp = rtp_time + gate_window;
-        receiver.discard_above_rtp_valid = true;
+  // Only non-periodic (explicit RTSP anchor) updates may trigger a seek
+  // flush, and only when the anchor itself jumped away from the expected
+  // playback position (or an explicit RTSP FLUSH armed gates).  Comparing
+  // buffer backlog depth alone against an anchor fires false seeks whenever
+  // pre-buffer depth exceeds the 5 s threshold.
+  int32_t abs_ref_delta = anchor_ref_delta < 0 ? -anchor_ref_delta
+                                              : anchor_ref_delta;
+  if (!periodic_sync &&
+      (gates_armed || (anchor_ref_delta_valid &&
+                       abs_ref_delta > seek_threshold))) {
+    uint32_t oldest_rtp = 0;
+    if (audio_buffer_oldest_timestamp(&receiver.buffer, &oldest_rtp)) {
+      int32_t rtp_ahead = (int32_t)(oldest_rtp - rtp_time);
+      int32_t abs_ahead = rtp_ahead < 0 ? -rtp_ahead : rtp_ahead;
+      if (abs_ahead > seek_threshold) {
+        force_realign = true;
+        ESP_LOGI(TAG,
+                 "Seek detected: oldest_rtp=%lu, new anchor rtp=%lu, "
+                 "delta=%ld samples (%.1f s) — flushing stale buffer",
+                 (unsigned long)oldest_rtp, (unsigned long)rtp_time,
+                 (long)rtp_ahead, (float)rtp_ahead / sample_rate);
+        audio_buffer_flush(&receiver.buffer);
+        receiver.timing.playout_started = false;
+        receiver.timing.pending_valid = false;
+        receiver.timing.pending_frame_len = 0;
+        receiver.timing.ready_time_us = 0;
+        receiver.timing.deferred_flush_pending = false;
+        audio_timing_reset_continuity(&receiver.timing);
+        receiver.blocks_read_in_sequence = 0;
+        receiver.timing.quick_start = true;
+        if (!gates_armed) {
+          receiver.discard_before_rtp = rtp_time;
+          receiver.discard_before_rtp_valid = true;
+          receiver.discard_above_rtp = rtp_time + gate_window;
+          receiver.discard_above_rtp_valid = true;
+        }
       }
     }
   }
@@ -389,9 +405,26 @@ void audio_receiver_set_sync_anchor_time(uint64_t clock_id,
   set_anchor_time_internal(clock_id, network_time_ns, rtp_time, true);
 }
 
+void audio_receiver_drop_buffered_frames(void) {
+  audio_buffer_flush(&receiver.buffer);
+  receiver.timing.pending_valid = false;
+  receiver.timing.pending_frame_len = 0;
+}
+
 void audio_receiver_set_playing(bool playing) {
+  bool was_playing = receiver.timing.playing;
+  if (playing && !was_playing) {
+    /* Drop frames that accumulated during pause so resume prefills from
+     * fresh post-resume audio (~300 ms) instead of stale pause backlog. */
+    audio_buffer_flush(&receiver.buffer);
+    receiver.timing.quick_start = false;
+    receiver.timing.ready_time_us = 0;
+    receiver.timing.consecutive_early_frames = 0;
+    audio_timing_reset_continuity(&receiver.timing);
+  }
   audio_timing_set_playing(&receiver.timing, playing);
   if (!playing) {
+    audio_buffer_flush(&receiver.buffer);
     receiver.blocks_read_in_sequence = 0;
     // Snapshot the expected RTP position at the moment of pause so that
     // Path B in audio_receiver_set_anchor_time() can compare the next
@@ -698,13 +731,11 @@ void audio_receiver_set_deferred_flush(uint32_t flush_until_ts) {
 }
 
 void audio_receiver_pause(void) {
-  // Stop the consumer.  The receiver tasks keep running so the audio buffer
-  // continues to fill with pre-buffered audio — TCP back-pressure naturally
-  // throttles the sender.  On resume the phone sends a fresh
-  // SETRATEANCHORTIME anchor that re-aligns the buffered frames to the
-  // correct wall-clock position; no flush or offset compensation is needed.
-  audio_timing_set_playing(&receiver.timing, false);
-  receiver.blocks_read_in_sequence = 0;
+  /* Stop the consumer and immediately release decoded PCM so pause goes
+   * silent at once and no stale 2 s backlog replays on resume.  The timing
+   * anchor is preserved (set_playing(false) snapshots paused_rtp for the
+   * resume anchor comparison). */
+  audio_receiver_set_playing(false);
 }
 
 uint16_t audio_receiver_get_buffered_port(void) {

@@ -136,6 +136,12 @@ bool audio_receiver_has_data(void);
 void audio_receiver_flush(void);
 
 /**
+ * Drop queued decoded PCM and pending frame without clearing the timing
+ * anchor or changing the playing flag (used by output pause/DMA flush).
+ */
+void audio_receiver_drop_buffered_frames(void);
+
+/**
  * Flush audio buffer for a mid-stream seek (FLUSH / immediate FLUSHBUFFERED).
  * Identical to audio_receiver_flush() but also sets timing.post_flush so
  * that audio_timing_read plays frames immediately after the seek instead of

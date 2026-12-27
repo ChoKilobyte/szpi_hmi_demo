@@ -11,12 +11,11 @@
 #include "ntp_clock.h"
 #include "ptp_clock.h"
 
-// Startup prefill target for normal (non-quick_start) playout: ~150 ms of PCM
-// before releasing on schedule (~19 x 352-sample frames at 44.1 kHz). The old
-// 2 ms value collapsed to MIN_STARTUP_FRAMES (4 frames, ~32 ms), which offered
-// almost no jitter margin at stream start; 1.9 s depths seen in logs are the
-// sender's pre-buffer backlog, not this prefill gate.
-#define DEFAULT_BUFFER_LATENCY_US 150000
+// Startup/resume prefill target for normal (non-quick_start) playout: ~300 ms
+// of PCM (~38 x 352-sample frames at 44.1 kHz) before releasing on schedule.
+// Keeps enough jitter margin without multi-second prefill waits; the 8 ms
+// fade-in in audio_output smooths gate opening.
+#define DEFAULT_BUFFER_LATENCY_US 300000
 // Additional pipeline latency to account for task scheduling, I2S write
 // blocking, and resampler processing.  Without this, frames pass the
 // timing check "on time" but actually exit the speaker several ms later.
@@ -490,10 +489,20 @@ void audio_timing_set_playing(audio_timing_t *timing, bool playing) {
 
   timing->playing = playing;
   if (!playing) {
-    // Discard any partially-pending frame so resume starts cleanly from
-    // the oldest frame in the sorted buffer.
+    // Discard any partially-pending frame and reset playout-start state so
+    // resume runs the normal ~300 ms prefill gate on fresh audio instead of
+    // immediately reading stale backlog with a stale continuity cursor.
     timing->pending_valid = false;
     timing->pending_frame_len = 0;
+    timing->playout_started = false;
+    timing->ready_time_us = 0;
+    timing->consecutive_early_frames = 0;
+    timing->quick_start = false;
+    timing->deferred_flush_pending = false;
+    timing->late_drop_count = 0;
+    timing->late_drop_active = false;
+    timing->late_drop_started_us = 0;
+    audio_timing_reset_continuity(timing);
   }
 }
 
