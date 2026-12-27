@@ -265,6 +265,11 @@ static void boot_key_init(void)
 /*---------------- AirPlay 接入：事件→意图，网络就绪→起服务 ----------------*/
 
 /* 组件回调（组件内部任务上下文）：只投意图，不做重活 */
+bool app_music_is_playing(void)
+{
+    return s_music_playing;
+}
+
 static void airplay_on_event(airplay_evt_t evt, int value, int value2, const char *text)
 {
     switch (evt) {
@@ -499,8 +504,8 @@ static void alert_dismiss(void)
     tone_stop();
     audio_out_set_alert_override(false);            // 恢复告警前的本机硬件音量
     voice_ai_alert_end();                           // 解除语音告警抢占状态
-    if (airplay_esp32_session_active() && !audio_out_airplay_active()) {
-        esp_err_t err = audio_out_airplay_begin();  // 会话仍在：恢复 44.1kHz 输出
+    if (airplay_esp32_session_active() && !audio_out_airplay_active() && s_music_playing) {
+        esp_err_t err = audio_out_airplay_begin();  // 会话仍在且音乐播放中：恢复 44.1kHz 输出
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "AirPlay 告警恢复失败：%s", esp_err_to_name(err));
             pa_en(0);
@@ -981,6 +986,20 @@ static void intent_router(const intent_t *it)
     case INTENT_AIRPLAY_PLAYING:
         s_music_playing = (it->payload != 0);
         ui_post_evt(UI_EVT_MUSIC_PLAYING, s_music_playing, NULL);
+        if (!s_music_playing) {
+            /* AirPlay 仅暂停、RTSP 会话未断：组件默认保持 audio_out_airplay_active=true
+             * 且 I2S 仍为 44.1kHz，会永久挡住唤醒麦克风。收回本地输出并切回 16kHz/开麦。 */
+            if (audio_out_airplay_active() && s_state != UI_STATE_ALERT) {
+                alert_pause_airplay();
+                ESP_LOGI(TAG, "AirPlay 暂停（会话保留）：收回本地音频输出，释放麦克风给唤醒监听");
+            }
+        } else if (airplay_esp32_session_active() && !audio_out_airplay_active() &&
+                   s_state != UI_STATE_ALERT) {
+            esp_err_t err = audio_out_airplay_begin();
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "AirPlay 恢复播放重新激活输出失败：%s", esp_err_to_name(err));
+            }
+        }
         break;
 
     case INTENT_AIRPLAY_VOLUME:

@@ -9,10 +9,15 @@
 
 #include "audio_receiver_internal.h"
 
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/idf_additions.h"
+#include "lwip/err.h"
+#include "lwip/pbuf.h"
+#include "lwip/tcpip.h"
+#include "lwip/udp.h"
 
 #include "audio_crypto.h"
 #include "network/socket_utils.h"
@@ -25,6 +30,20 @@
 #define RESEND_ERROR_BACKOFF_US  300000 // Backoff after sendto failure
 #define MAX_RESEND_GAP           RESEND_WINDOW_BITS
 
+/* lwIP BSD UDP sockets hard-cap their recvmbox at CONFIG_LWIP_UDP_RECVMBOX_SIZE
+ * (64 packets here), regardless of SO_RCVBUF bytes — sender bursts larger than
+ * 64 datagrams overflow that mbox and drop before recvfrom() ever runs.
+ * Receive RTP via a raw udp_pcb callback into a PSRAM ring instead. */
+#define RX_RING_DEFAULT_CAPACITY 512 // ~4.1 s of 8 ms ALAC packets (~1.05 MB PSRAM)
+#define RX_RING_MIN_CAPACITY     256
+
+/* Deduplication + reorder acceptance window.  Playout runs ~1.8 s (~225 seqs)
+ * behind the newest received RTP, so a packet arriving tens/hundreds of seqs
+ * behind max_seq is usually still ahead of playout and belongs in the sorted
+ * PCM queue, NOT dropped as "stale". */
+#define RX_SEQ_TAGS_SIZE         256 // power of two, indexed by seq & 255
+#define RX_REORDER_WINDOW_SEQ    256 // accept late packets up to 255 seqs (~2 s) back
+
 #if CONFIG_FREERTOS_UNICORE
 #define AUDIO_TASK_CORE 0
 #else
@@ -36,6 +55,26 @@
 // the idle task has removed the old self-deleted task from FreeRTOS lists.
 static uint8_t *s_recv_packet_buf;
 static uint8_t *s_ctrl_packet_buf;
+
+typedef struct {
+  uint16_t len;
+  uint16_t reserved;
+  uint8_t data[MAX_RTP_PACKET_SIZE];
+} rx_ring_slot_t;
+
+static rx_ring_slot_t *s_rx_ring;
+static int s_rx_ring_cap;
+static uint32_t s_rx_head;
+static uint32_t s_rx_tail;
+static portMUX_TYPE s_rx_lock = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_rx_sem;
+static struct udp_pcb *s_udp_pcb;
+static uint32_t s_rx_ring_drops;
+
+/* Sequence dedupe table: maps seq & 255 -> last accepted full uint16 seq in
+ * that slot (UINT32_MAX = empty).  Only touched by receiver_task. */
+EXT_RAM_BSS_ATTR static uint32_t s_rx_seq_tags[RX_SEQ_TAGS_SIZE];
+static uint16_t s_rx_max_seq;
 
 static const char *TAG = "audio_rt";
 
@@ -229,70 +268,178 @@ static void resend_retry_if_due(audio_receiver_state_t *state) {
   }
 }
 
-static bool track_regular_rtp_sequence(audio_receiver_state_t *state,
-                                       uint16_t seq) {
-  if (!state->rtp_sequence_valid) {
-    state->rtp_sequence_valid = true;
-    state->stats.last_seq = seq;
-    return true;
+static bool rx_ring_push_locked(const uint8_t *data, const struct pbuf *p,
+                               uint16_t len) {
+  if (!s_rx_ring || !s_rx_sem || len == 0 || len > MAX_RTP_PACKET_SIZE) {
+    return false;
   }
 
-  uint16_t expected_seq = (uint16_t)(state->stats.last_seq + 1);
-  int16_t delta = (int16_t)(seq - expected_seq);
-  if (delta == 0) {
-    state->stats.last_seq = seq;
-    return true;
-  }
-
-  if (delta > 0) {
-    uint16_t gap = (uint16_t)delta;
-    if (gap <= MAX_RESEND_GAP) {
-      state->stats.packets_dropped += gap;
-      resend_track_missing(state, expected_seq, gap);
-      resend_request_range(state, expected_seq, gap);
+  bool pushed = false;
+  portENTER_CRITICAL(&s_rx_lock);
+  if (s_rx_tail - s_rx_head < (uint32_t)s_rx_ring_cap) {
+    rx_ring_slot_t *slot = &s_rx_ring[s_rx_tail % (uint32_t)s_rx_ring_cap];
+    if (p) {
+      pbuf_copy_partial(p, slot->data, len, 0);
     } else {
-      ESP_LOGD(TAG, "RTP gap too large for resend: seq=%u expected=%u gap=%u",
-               seq, expected_seq, gap);
+      memcpy(slot->data, data, len);
     }
-    state->stats.last_seq = seq;
-    return true;
+    slot->len = len;
+    s_rx_tail++;
+    pushed = true;
   }
+  portEXIT_CRITICAL(&s_rx_lock);
 
-  if (resend_mark_received(state, seq)) {
-    return true;
+  if (pushed) {
+    xSemaphoreGive(s_rx_sem);
   }
-
-  ESP_LOGD(TAG, "Dropping stale RTP packet seq=%u expected=%u", seq,
-           expected_seq);
-  return false;
+  return pushed;
 }
 
-static bool realtime_receive_packet(audio_stream_t *stream, uint8_t *packet,
-                                    struct sockaddr_in *src_addr,
-                                    socklen_t *addr_len) {
-  audio_receiver_state_t *state = audio_stream_state(stream);
+static void udp_audio_rx_cb(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+                            const ip_addr_t *addr, u16_t port) {
+  (void)arg;
+  (void)pcb;
+  (void)addr;
+  (void)port;
+  if (!p) {
+    return;
+  }
 
-  ssize_t len = recvfrom(state->data_socket, packet, MAX_RTP_PACKET_SIZE, 0,
-                         (struct sockaddr *)src_addr, addr_len);
-  if (len < 0) {
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      resend_retry_if_due(state);
-      return true;
-    }
-    if (stream->running) {
-      ESP_LOGE(TAG, "recvfrom error: %d", errno);
+  bool ok = false;
+  if (p->tot_len > 0 && p->tot_len <= MAX_RTP_PACKET_SIZE) {
+    ok = rx_ring_push_locked(NULL, p, (uint16_t)p->tot_len);
+  }
+  if (!ok) {
+    __atomic_add_fetch(&s_rx_ring_drops, 1, __ATOMIC_RELAXED);
+  }
+  pbuf_free(p);
+}
+
+typedef struct {
+  uint16_t port;
+  uint16_t bound_port;
+  err_t err;
+  struct udp_pcb *pcb;
+} raw_udp_open_ctx_t;
+
+static void raw_udp_open_cb(void *arg) {
+  raw_udp_open_ctx_t *ctx = (raw_udp_open_ctx_t *)arg;
+  ctx->pcb = udp_new();
+  if (!ctx->pcb) {
+    ctx->err = ERR_MEM;
+    return;
+  }
+  ctx->err = udp_bind(ctx->pcb, IP_ANY_TYPE, ctx->port);
+  if (ctx->err != ERR_OK) {
+    udp_remove(ctx->pcb);
+    ctx->pcb = NULL;
+    return;
+  }
+  udp_recv(ctx->pcb, udp_audio_rx_cb, NULL);
+  ctx->bound_port = ctx->pcb->local_port;
+}
+
+static void raw_udp_close_cb(void *arg) {
+  struct udp_pcb **pcb_ptr = (struct udp_pcb **)arg;
+  if (*pcb_ptr) {
+    udp_remove(*pcb_ptr);
+    *pcb_ptr = NULL;
+  }
+}
+
+static void raw_udp_close(void) {
+  if (s_udp_pcb) {
+    struct udp_pcb *pcb = s_udp_pcb;
+    s_udp_pcb = NULL;
+    tcpip_callback_wait(raw_udp_close_cb, &pcb);
+  }
+}
+
+static void rx_resources_free(void) {
+  raw_udp_close();
+  if (s_rx_sem) {
+    vSemaphoreDelete(s_rx_sem);
+    s_rx_sem = NULL;
+  }
+  if (s_rx_ring) {
+    heap_caps_free(s_rx_ring);
+    s_rx_ring = NULL;
+  }
+  s_rx_ring_cap = 0;
+  s_rx_head = 0;
+  s_rx_tail = 0;
+}
+
+/* Returns true if this seq should be decoded and queued; false for duplicates
+ * or genuinely ancient packets outside the reorder window. */
+static bool track_rtp_sequence(audio_receiver_state_t *state, uint16_t seq,
+                               bool is_retransmit) {
+  if (!state->rtp_sequence_valid) {
+    memset(s_rx_seq_tags, 0xFF, sizeof(s_rx_seq_tags));
+    state->rtp_sequence_valid = true;
+    s_rx_max_seq = seq;
+    state->stats.last_seq = seq;
+    s_rx_seq_tags[seq & (RX_SEQ_TAGS_SIZE - 1)] = (uint32_t)seq;
+    return true;
+  }
+
+  uint32_t tag = (uint32_t)seq;
+  if (s_rx_seq_tags[seq & (RX_SEQ_TAGS_SIZE - 1)] == tag) {
+    // Duplicate of an already accepted packet (not a dropped new packet).
+    if (is_retransmit) {
+      resend_mark_received(state, seq);
     }
     return false;
   }
 
-  if (len == 0) {
+  int32_t delta = (int32_t)(int16_t)(seq - s_rx_max_seq);
+  if (delta < 0 && -delta >= RX_REORDER_WINDOW_SEQ) {
+    ESP_LOGD(TAG, "Dropping out-of-window stale RTP seq=%u max=%u", seq,
+             s_rx_max_seq);
+    state->stats.packets_dropped++;
+    return false;
+  }
+
+  s_rx_seq_tags[seq & (RX_SEQ_TAGS_SIZE - 1)] = tag;
+
+  if (is_retransmit) {
+    // Retransmit within the reorder window is fresh audio unless deduped above.
+    // Do NOT reject merely because its hole left the 64-entry NACK mask.
+    resend_mark_received(state, seq);
     return true;
   }
+
+  if (delta > 0) {
+    uint16_t expected_seq = (uint16_t)(s_rx_max_seq + 1);
+    uint16_t gap = (uint16_t)delta;
+    if (gap <= MAX_RESEND_GAP) {
+      // Record for NACK recovery, but do NOT count unrecovered sequence holes
+      // in packets_dropped up front: retransmits that arrive later ARE decoded
+      // and inserted in RTP-timestamp order.  Holes still open at play time
+      // are counted by the timing engine (gaps).
+      resend_track_missing(state, expected_seq, gap);
+      resend_request_range(state, expected_seq, gap);
+    } else {
+      ESP_LOGW(TAG, "RTP gap too large for resend: seq=%u expected=%u gap=%u",
+               seq, expected_seq, gap);
+    }
+    s_rx_max_seq = seq;
+    state->stats.last_seq = seq;
+  }
+
+  // delta < 0 within RX_REORDER_WINDOW_SEQ: late/reordered packet, not in our
+  // dedupe table yet — accept so audio_buffer sorts it by RTP timestamp.
+  return true;
+}
+
+static void realtime_process_datagram(audio_stream_t *stream,
+                                      const uint8_t *packet, size_t len) {
+  audio_receiver_state_t *state = audio_stream_state(stream);
 
   state->stats.packets_received++;
 
   const uint8_t *rtp_data = packet;
-  size_t rtp_len = (size_t)len;
+  size_t rtp_len = len;
 
   /* Retransmit packets (payload type 0x56, usually marker 0xD6) have a
      4-byte outer header before the inner RTP packet. Strip it and parse the
@@ -311,21 +458,13 @@ static bool realtime_receive_packet(audio_stream_t *stream, uint8_t *packet,
 
   if (!payload || payload_len == 0) {
     state->stats.packets_dropped++;
-    return true;
+    return;
   }
 
-  if (is_retransmit) {
-    if (!resend_mark_received(state, seq)) {
-      ESP_LOGD(TAG, "Dropping stale retransmit seq=%u", seq);
-      return true;
-    }
-    resend_retry_if_due(state);
-  } else if (!track_regular_rtp_sequence(state, seq)) {
-    return true;
-  } else {
-    state->stats.last_timestamp = timestamp;
-    resend_retry_if_due(state);
+  if (!track_rtp_sequence(state, seq, is_retransmit)) {
+    return;
   }
+  state->stats.last_timestamp = timestamp;
 
   state->blocks_read++;
   state->blocks_read_in_sequence++;
@@ -340,7 +479,7 @@ static bool realtime_receive_packet(audio_stream_t *stream, uint8_t *packet,
     if (decrypted_len < 0) {
       state->stats.decrypt_errors++;
       state->stats.packets_dropped++;
-      return true;
+      return;
     }
     audio_data = state->decrypt_buffer;
     audio_len = (size_t)decrypted_len;
@@ -349,8 +488,6 @@ static bool realtime_receive_packet(audio_stream_t *stream, uint8_t *packet,
   if (!audio_stream_process_frame(state, timestamp, audio_data, audio_len)) {
     state->stats.packets_dropped++;
   }
-
-  return true;
 }
 
 static void receiver_task(void *pvParameters) {
@@ -372,12 +509,46 @@ static void receiver_task(void *pvParameters) {
     return;
   }
 
-  struct sockaddr_in src_addr;
-  socklen_t addr_len = sizeof(src_addr);
+  uint32_t drops_reported = 0;
+  int64_t last_drop_log_us = 0;
 
   while (stream->running) {
-    if (!realtime_receive_packet(stream, packet, &src_addr, &addr_len)) {
-      break;
+    if (s_rx_sem &&
+        xSemaphoreTake(s_rx_sem, pdMS_TO_TICKS(50)) == pdTRUE) {
+      uint16_t len = 0;
+      portENTER_CRITICAL(&s_rx_lock);
+      if (s_rx_ring && s_rx_head != s_rx_tail) {
+        const rx_ring_slot_t *slot =
+            &s_rx_ring[s_rx_head % (uint32_t)s_rx_ring_cap];
+        len = slot->len;
+        if (len <= MAX_RTP_PACKET_SIZE) {
+          memcpy(packet, slot->data, len);
+        } else {
+          len = 0;
+        }
+        s_rx_head++;
+      }
+      portEXIT_CRITICAL(&s_rx_lock);
+
+      if (len > 0) {
+        realtime_process_datagram(stream, packet, len);
+      }
+    }
+    resend_retry_if_due(state);
+
+    uint32_t drops_now = __atomic_load_n(&s_rx_ring_drops, __ATOMIC_RELAXED);
+    if (drops_now != drops_reported) {
+      uint32_t delta = drops_now - drops_reported;
+      drops_reported = drops_now;
+      state->stats.packets_dropped += delta;
+      int64_t now_us = esp_timer_get_time();
+      if (now_us - last_drop_log_us >= 1000000LL) {
+        last_drop_log_us = now_us;
+        ESP_LOGW(TAG,
+                 "RX packet ring overflow: +%u datagrams dropped (total=%u, "
+                 "cap=%d pk)",
+                 (unsigned)delta, (unsigned)drops_now, s_rx_ring_cap);
+      }
     }
   }
 
@@ -472,20 +643,17 @@ static void control_receiver_task(void *pvParameters) {
       }
       break;
 
-    case 0x56: { // Retransmit response — forward inner RTP to data socket
-      if (len < 8 || state->data_socket <= 0) {
+    case 0x56: { // Retransmit response — enqueue for receiver task directly
+      if (len < 8 || (size_t)len > MAX_RTP_PACKET_SIZE) {
         break;
       }
-      /* Re-wrap as a 0x56 retransmit and send to our own data socket so the
-         receiver task processes it in the same thread as normal packets.
-         This avoids concurrent access to the decoder and decrypt buffer. */
+      /* Push the 0x56 outer datagram straight into the PSRAM ring instead of
+         loopback sendto() into a UDP socket mbox: avoids loopback drops and
+         still decodes on receiver_task (single decoder/decrypt context). */
       packet[1] = 0x56;
-      struct sockaddr_in self = {0};
-      self.sin_family = AF_INET;
-      self.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-      self.sin_port = htons(state->data_port);
-      sendto(state->data_socket, packet, (size_t)len, 0,
-             (struct sockaddr *)&self, sizeof(self));
+      if (!rx_ring_push_locked(packet, NULL, (uint16_t)len)) {
+        __atomic_add_fetch(&s_rx_ring_drops, 1, __ATOMIC_RELAXED);
+      }
       break;
     }
 
@@ -527,33 +695,56 @@ static esp_err_t realtime_start(audio_stream_t *stream, uint16_t port) {
     }
   }
 
-  uint16_t bound_port = port;
-  /* UDP 实际排队上限取 min(SO_RCVBUF 字节预算, UDP_RECVMBOX_SIZE 包数 mbox)。
-   * mbox 上限 64 包（约 512ms），SO_RCVBUF 给足 128KB 字节额度避免先被字节
-   * 上限截断；旧配置残留别名曾把 mbox 覆盖成 6 包（~48ms），导致周期性丢包。 */
-  state->data_socket = socket_utils_bind_udp(port, 1, 131072, &bound_port);
-  if (state->data_socket < 0) {
+  state->data_socket = -1;
+
+  int ring_cap = RX_RING_DEFAULT_CAPACITY;
+  size_t ring_bytes = (size_t)ring_cap * sizeof(rx_ring_slot_t);
+  s_rx_ring = (rx_ring_slot_t *)heap_caps_malloc(
+      ring_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!s_rx_ring) {
+    ring_cap = RX_RING_MIN_CAPACITY;
+    ring_bytes = (size_t)ring_cap * sizeof(rx_ring_slot_t);
+    s_rx_ring = (rx_ring_slot_t *)heap_caps_malloc(
+        ring_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  }
+  if (!s_rx_ring) {
+    ESP_LOGE(TAG, "Failed to allocate PSRAM RX packet ring");
+    return ESP_ERR_NO_MEM;
+  }
+  s_rx_ring_cap = ring_cap;
+  s_rx_head = 0;
+  s_rx_tail = 0;
+  __atomic_store_n(&s_rx_ring_drops, 0, __ATOMIC_RELAXED);
+  s_rx_sem = xSemaphoreCreateCounting(ring_cap, 0);
+  if (!s_rx_sem) {
+    rx_resources_free();
+    return ESP_ERR_NO_MEM;
+  }
+
+  raw_udp_open_ctx_t open_ctx = {.port = port, .bound_port = 0, .err = ERR_OK, .pcb = NULL};
+  if (tcpip_callback_wait(raw_udp_open_cb, &open_ctx) != ERR_OK ||
+      open_ctx.err != ERR_OK || !open_ctx.pcb) {
+    ESP_LOGE(TAG, "Failed to bind raw UDP audio pcb on port %u (err=%d)", port,
+             open_ctx.err);
+    rx_resources_free();
     return ESP_FAIL;
   }
-  int actual_rcvbuf = 0;
-  socklen_t rcvbuf_len = sizeof(actual_rcvbuf);
-  if (getsockopt(state->data_socket, SOL_SOCKET, SO_RCVBUF, &actual_rcvbuf,
-                 &rcvbuf_len) == 0) {
-    ESP_LOGI(TAG, "UDP data SO_RCVBUF requested=131072 actual=%d", actual_rcvbuf);
-  }
-  // Keep the receive loop awake so resend_retry_if_due() can repeat NACKs
-  // even when no fresh RTP packets arrive.
-  struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
-  setsockopt(state->data_socket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  state->data_port = bound_port;
+  s_udp_pcb = open_ctx.pcb;
+  state->data_port = open_ctx.bound_port;
+
+  ESP_LOGI(TAG,
+           "Raw UDP audio bound on port %u: PSRAM RX ring %d pk (~%.1f s ALAC, "
+           "%u B), bypassing 64-slot lwIP mbox",
+           state->data_port, ring_cap,
+           (double)ring_cap * 352.0 * 1000.0 / 44100.0, (unsigned)ring_bytes);
 
   if (state->control_port > 0) {
     uint16_t ctrl_bound = state->control_port;
     state->control_socket =
         socket_utils_bind_udp(state->control_port, 1, 0, &ctrl_bound);
     if (state->control_socket < 0) {
-      close(state->data_socket);
-      state->data_socket = 0;
+      state->control_socket = 0;
+      rx_resources_free();
       return ESP_FAIL;
     }
     state->control_port = ctrl_bound;
@@ -578,9 +769,8 @@ static esp_err_t realtime_start(audio_stream_t *stream, uint16_t port) {
       close(state->control_socket);
       state->control_socket = 0;
     }
-    close(state->data_socket);
-    state->data_socket = 0;
     stream->running = false;
+    rx_resources_free();
     return ESP_FAIL;
   }
 
@@ -596,9 +786,13 @@ static esp_err_t realtime_start(audio_stream_t *stream, uint16_t port) {
       close(state->control_socket);
       state->control_socket = 0;
       stream->running = false;
-      close(state->data_socket);
-      state->data_socket = 0;
+      if (s_rx_sem) {
+        xSemaphoreGive(s_rx_sem);
+      }
       realtime_wait_for_tasks_stopped(state, 20);
+      if (!state->task_handle && !state->control_task_handle) {
+        rx_resources_free();
+      }
       return ESP_FAIL;
     }
   }
@@ -609,22 +803,29 @@ static esp_err_t realtime_start(audio_stream_t *stream, uint16_t port) {
 static void realtime_stop(audio_stream_t *stream) {
   audio_receiver_state_t *state = audio_stream_state(stream);
   if (!stream->running && !state->task_handle && !state->control_task_handle) {
+    if (s_udp_pcb || s_rx_ring || s_rx_sem) {
+      rx_resources_free();
+    }
     return;
   }
 
   stream->running = false;
 
-  if (state->data_socket > 0) {
-    close(state->data_socket);
-    state->data_socket = 0;
-  }
+  /* Stop the network producer first, then wake receiver_task off the ring. */
+  raw_udp_close();
+
   if (state->control_socket > 0) {
     close(state->control_socket);
     state->control_socket = 0;
   }
+  if (s_rx_sem) {
+    xSemaphoreGive(s_rx_sem);
+  }
 
   if (!realtime_wait_for_tasks_stopped(state, 20)) {
     ESP_LOGW(TAG, "Audio receiver task did not exit within timeout");
+  } else {
+    rx_resources_free();
   }
 }
 

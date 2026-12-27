@@ -556,13 +556,7 @@ size_t audio_timing_read(audio_timing_t *timing, audio_buffer_t *buffer,
   // this loop normally only clears a small residual PCM backlog.
   enum { MAX_DRAIN_ATTEMPTS = 64 };
   const int64_t drain_deadline_us = esp_timer_get_time() + 1500;
-  // Set when the drain loop below discards at least one late frame in this
-  // call, or when a previous call left a drop run unfinished.  A drop run
-  // re-locks the stream onto a new position, so both the release point for
-  // the next playable frame and the point at which dropping stops tighten
-  // from the wide jitter threshold to half a frame period — see the gate
-  // below.
-  bool dropped_late = timing->late_drop_active;
+  int late_drops_this_call = 0;
   // Stale start-island frames skipped in this call (see the check below).
   int start_skips = 0;
   for (int attempt = 0; attempt < MAX_DRAIN_ATTEMPTS; attempt++) {
@@ -748,41 +742,30 @@ size_t audio_timing_read(audio_timing_t *timing, audio_buffer_t *buffer,
       int64_t early_us = 0;
       if (compute_early_us(timing, format, hdr->rtp_timestamp, sync_mode,
                            &early_us)) {
-        // Hold-release point.  A FRESH frame is shelved as pending when it
-        // is more than the (wide, jitter-hysteresis) threshold early.  But a
-        // frame ALREADY pending is re-checked once per frame period (~8 ms),
-        // and must be held until its play time has actually arrived —
-        // releasing it at the threshold instead starts playback up to
-        // threshold_us early, and nothing downstream ever corrects position,
-        // so the whole session inherits that bias (measured: err pinned at
-        // +33..48 ms with the 50 ms realtime threshold).  Releasing at half
-        // a frame period centres the startup error at 0 (±4 ms at 44.1 kHz).
-        // Frames following a drop run or a detected RTP gap also use the
-        // strict release, so discontinuity recovery re-locks position
-        // precisely instead of anywhere inside the wide threshold.
+        // Hold-release point.  timing_threshold_us comes from Kconfig (200 ms
+        // for realtime streams in this build) — using it as a fresh-frame
+        // release threshold would play frames up to 200 ms ahead of schedule
+        // and park the whole session early (the 710 ppm position servo takes
+        // tens of seconds to undo a few tens of ms).  Hold fresh frames once
+        // they are more than 2 frame periods (~16 ms) early, and release a
+        // pending frame at half a frame period (~4 ms) so playout locks to
+        // its scheduled instant.  Early frames are held, never dropped.
         int64_t frame_period_us =
             ((int64_t)frame_samples * 1000000LL) / format->sample_rate;
         int64_t strict_us = frame_period_us / 2;
-        int64_t release_us = (from_pending || dropped_late || gap)
-                                 ? strict_us
-                                 : timing_threshold_us;
+        int64_t fresh_hold_us =
+            timing_threshold_us < (2 * frame_period_us)
+                ? timing_threshold_us
+                : (2 * frame_period_us);
+        int64_t release_us = (from_pending || gap) ? strict_us : fresh_hold_us;
 
-        // Late gate, with hysteresis.  Lateness beyond the wide threshold
-        // STARTS a drop run; once started, frames keep being dropped until
-        // the stream is back on schedule rather than until it is merely
-        // inside the threshold again.
-        //
-        // Stopping at the threshold is what left the realtime path parked at
-        // err = -(threshold - one drain overshoot) for the rest of a session
-        // and made the drop path the sole regulator of queue depth (issue
-        // #122): every disturbance walked the position later, the drain
-        // clawed back just enough to re-enter the threshold, and the standing
-        // offset survived because the position servo's 710 ppm of authority
-        // needs ~11 minutes to remove 470 ms.  Draining to the strict window
-        // instead makes err ≈ 0 the equilibrium, so the servo only ever has
-        // to handle crystal drift — which is what it was designed for.
-        int64_t late_limit_us =
-            dropped_late ? -strict_us : -timing_threshold_us;
+        // Late gate: drop ONLY frames still outside the wide late threshold.
+        // Never tighten late_limit_us to -strict_us during a drain: doing so
+        // threw away contiguous frames that were merely 4–36 ms late, leaving
+        // 7–39 ms holes and repeated drain-complete logs.  Slightly late
+        // frames play immediately; only genuinely stale (>threshold) frames
+        // are skipped to catch up.
+        int64_t late_limit_us = -timing_threshold_us;
 
         // A contiguous frame is no longer exempt from the early gate.  It
         // used to bypass it entirely so that measurement noise could not
@@ -871,7 +854,6 @@ size_t audio_timing_read(audio_timing_t *timing, audio_buffer_t *buffer,
           // Do not log per frame here; UART logging in the playout task is
           // expensive and can itself cause further lateness.  A single summary
           // is emitted when playout resumes.
-          dropped_late = true;
           int64_t late_now_us = esp_timer_get_time();
           if (!timing->late_drop_active) {
             timing->late_drop_started_us = late_now_us;
@@ -911,6 +893,13 @@ size_t audio_timing_read(audio_timing_t *timing, audio_buffer_t *buffer,
             timing->pending_frame_len = 0;
           } else {
             audio_buffer_return(buffer, item);
+          }
+          late_drops_this_call++;
+          if (late_drops_this_call >= 8) {
+            // Cap one-call loss to 8 frames (~64 ms) and emit one frame of
+            // silence so the caller keeps DMA-paced timing on the next read.
+            memset(out, 0, frame_samples * AUDIO_OUT_CHANNELS * sizeof(int16_t));
+            return frame_samples;
           }
           continue;
         }

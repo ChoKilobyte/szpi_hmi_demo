@@ -1,6 +1,8 @@
 #include "wake_word.h"
 
+#include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
@@ -38,10 +40,11 @@ static int64_t now_ms(void)
 
 static bool wake_can_listen(void)
 {
+    /* 只看本地输出是否真正被 AirPlay 占用（44.1kHz 正在驱动喇叭），
+     * 不要求 airplay_esp32_session_active()==false：暂停/空闲但会话未断时可正常监听。 */
     return voice_ai_is_idle() &&
            !audio_out_airplay_active() &&
-           !audio_out_airplay_stop_pending() &&
-           !airplay_esp32_session_active();
+           !audio_out_airplay_stop_pending();
 }
 
 static void wake_task(void *arg)
@@ -108,25 +111,65 @@ static void wake_task(void *arg)
         return;
     }
 
-    const int mic_slot = CONFIG_HMI_VOICE_MIC_SLOT;
-    const int slot = (mic_slot >= 0 && mic_slot < 4) ? mic_slot : 0;
+    const bool auto_slot = (CONFIG_HMI_VOICE_MIC_SLOT < 0);
+    int slot = voice_ai_mic_slot_get();
     bool listening = false;
     bool was_paused_log = false;
     int read_errs = 0;
     int64_t resume_not_before = now_ms() + 500;
     int64_t last_stat_ms = now_ms();
+    int64_t pause_since_ms = now_ms();
+    int64_t next_pause_log_ms = pause_since_ms + 15000;
+    int64_t voice_busy_since_ms = 0;
+    int64_t auto_win_start_ms = now_ms();
+    uint64_t auto_sq[4] = {0, 0, 0, 0};
+    uint32_t auto_frames = 0;
 
     for (;;) {
-        if (!wake_can_listen() || now_ms() < resume_not_before) {
+        bool can_listen = wake_can_listen();
+        if (!voice_ai_is_idle()) {
+            if (voice_busy_since_ms == 0) voice_busy_since_ms = now_ms();
+            /* 语音链路自身最长会话预算远低于 90s；超时未回 IDLE 触发兜底取消。 */
+            if (now_ms() - voice_busy_since_ms >= 90000) {
+                ESP_LOGW(TAG, "超时兜底恢复：voice 非 IDLE 已持续 %lld ms，强制请求回 IDLE 以恢复唤醒",
+                         (long long)(now_ms() - voice_busy_since_ms));
+                voice_ai_force_cancel_busy("wake_watchdog_90s");
+                voice_busy_since_ms = now_ms();
+            }
+        } else {
+            voice_busy_since_ms = 0;
+        }
+
+        if (!can_listen || now_ms() < resume_not_before) {
             if (listening) {
                 listening = false;
                 (void)audio_out_wake_mic_set_active(false);
-                ESP_LOGI(TAG, "暂停唤醒喂数（phase 非 IDLE 或 AirPlay/告警占用音频），PSRAM=%u B internal=%u B",
+                pause_since_ms = now_ms();
+                next_pause_log_ms = pause_since_ms + 15000;
+                ESP_LOGI(TAG, "暂停唤醒喂数（voice_idle=%d ap_out=%d ap_stop_pend=%d ap_sess=%d），PSRAM=%u B internal=%u B",
+                         voice_ai_is_idle() ? 1 : 0, audio_out_airplay_active() ? 1 : 0,
+                         audio_out_airplay_stop_pending() ? 1 : 0,
+                         airplay_esp32_session_active() ? 1 : 0,
                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
             } else if (!was_paused_log) {
                 was_paused_log = true;
-                ESP_LOGI(TAG, "唤醒待机监听暂停中（等待 voice IDLE 且 AirPlay 空闲）");
+                pause_since_ms = now_ms();
+                next_pause_log_ms = pause_since_ms + 15000;
+                ESP_LOGI(TAG, "唤醒待机监听暂停中（voice_idle=%d ap_out=%d ap_stop_pend=%d ap_sess=%d）",
+                         voice_ai_is_idle() ? 1 : 0, audio_out_airplay_active() ? 1 : 0,
+                         audio_out_airplay_stop_pending() ? 1 : 0,
+                         airplay_esp32_session_active() ? 1 : 0);
+            }
+            if (now_ms() >= next_pause_log_ms) {
+                next_pause_log_ms = now_ms() + 15000;
+                ESP_LOGW(TAG, "唤醒暂停兜底检查：已连续暂停 %lld ms 仍未恢复（voice_idle=%d ap_out=%d "
+                              "ap_stop_pend=%d ap_sess=%d resume_in_ms=%lld）",
+                         (long long)(now_ms() - pause_since_ms),
+                         voice_ai_is_idle() ? 1 : 0, audio_out_airplay_active() ? 1 : 0,
+                         audio_out_airplay_stop_pending() ? 1 : 0,
+                         airplay_esp32_session_active() ? 1 : 0,
+                         (long long)(resume_not_before - now_ms()));
             }
             vTaskDelay(pdMS_TO_TICKS(WAKE_IDLE_DELAY_MS));
             continue;
@@ -142,7 +185,11 @@ static void wake_task(void *arg)
              * 对 malloc(24) 的 6 元素队列数组越界遍历 9 项，clean 必现 LoadProhibited。 */
             listening = true;
             read_errs = 0;
-            ESP_LOGI(TAG, "恢复 16kHz 单声道喂数（mic_slot=%d）", slot);
+            auto_win_start_ms = now_ms();
+            memset(auto_sq, 0, sizeof(auto_sq));
+            auto_frames = 0;
+            ESP_LOGI(TAG, "恢复 16kHz 单声道喂数（mic_slot=%d，此前暂停 %lld ms）",
+                     slot, (long long)(now_ms() - pause_since_ms));
         }
 
         if (!wake_can_listen()) {
@@ -166,6 +213,35 @@ static void wake_task(void *arg)
             continue;
         }
 
+        if (auto_slot) {
+            for (int ch = 0; ch < 4; ch++) {
+                uint64_t sq = 0;
+                for (int i = 0; i < chunk; i++) {
+                    int32_t v = raw[i * 4 + ch];
+                    sq += (uint64_t)((int64_t)v * (int64_t)v);
+                }
+                auto_sq[ch] += sq;
+            }
+            auto_frames += (uint32_t)chunk;
+            if (now_ms() - auto_win_start_ms >= 1000) {
+                double rms[4];
+                int best = 0;
+                for (int ch = 0; ch < 4; ch++) {
+                    rms[ch] = sqrt((double)auto_sq[ch] / (double)(auto_frames > 0 ? auto_frames : 1));
+                    if (rms[ch] > rms[best]) best = ch;
+                }
+                if (best != slot && rms[best] > rms[slot] * 1.2) {
+                    slot = best;
+                    voice_ai_set_auto_mic_slot(slot);
+                    ESP_LOGI(TAG, "自动选麦切换 mic_slot=%d 四路RMS=[%.0f,%.0f,%.0f,%.0f]",
+                             slot, rms[0], rms[1], rms[2], rms[3]);
+                }
+                auto_win_start_ms = now_ms();
+                memset(auto_sq, 0, sizeof(auto_sq));
+                auto_frames = 0;
+            }
+        }
+
         for (int i = 0; i < chunk; i++) {
             mono[i] = raw[i * 4 + slot];
         }
@@ -175,6 +251,7 @@ static void wake_task(void *arg)
                      r, wn->get_word_name(wn_data, r) ? wn->get_word_name(wn_data, r) : "?");
             listening = false;
             (void)audio_out_wake_mic_set_active(false);
+            voice_ai_set_auto_mic_slot(slot);
             (void)intent_post(INTENT_PTT, 0);
             resume_not_before = now_ms() + WAKE_RESUME_DELAY_MS;
         }

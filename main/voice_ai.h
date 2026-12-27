@@ -37,6 +37,14 @@ bool voice_ai_start(void);
 void voice_ai_ptt(void);
 /* 供常驻唤醒任务判断互斥：非 IDLE（录音/思考/下载/说话/准备）或持有音频输出时为 false。 */
 bool voice_ai_is_idle(void);
+/* 当前生效的录音/唤醒主麦 raw slot（配置固定槽或自动探测选定槽）。 */
+int voice_ai_mic_slot_get(void);
+/* 自动选麦模式下由唤醒监听回报探测到的主麦槽位。 */
+void voice_ai_set_auto_mic_slot(int slot);
+/* 唤醒看门狗兜底：请求正在进行的语音会话立即取消并收敛回 IDLE。 */
+void voice_ai_force_cancel_busy(const char *reason);
+/* main.c 维护的 AirPlay 播放状态（false = 无会话或暂停/空闲，会话可仍在）。 */
+bool app_music_is_playing(void);
 void voice_ai_on_net(bool up);
 void voice_ai_on_mqtt(bool up);
 void voice_ai_alert_begin(void);

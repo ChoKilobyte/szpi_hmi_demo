@@ -133,32 +133,34 @@ menu "家居智能管家 · 网络配置"
                 host 复用 HMI_CHOBIST_HOST。
 
         config HMI_VOICE_MIC_SLOT
-            int "录音选中的 ES7210 raw 通道（0..3）"
-            range 0 3
-            default 1
+            int "录音选中的 ES7210 raw 通道（0..3，-1 自动按能量选麦）"
+            range -1 3
+            default 0
             help
-                首版固定选择一个 raw 通道（不做四路求和）。BSP raw 通道 0 是 AEC
-                回声参考（ref），1/3 才是麦克风通道，默认取 1；串口每会话汇总
-                四路 RMS/峰值/DC/削波供逐麦审计。
+                4 通道 TDM 原始槽位（I2S RX 交织顺序 raw[i*4+slot]）。
+                本板实测 slot0/slot3 为高人声能量通道（说话 slot0 RMS 约 2162，
+                slot3 同样偏高），slot1 实测 RMS 仅约 243（弱信号/参考通道）；
+                注意 esp32_s3_szp.c 旧注释把 slot0 当 ref 与真机实测不符。
+                默认主麦取 0；设为 -1 时唤醒与录音按短时窗四路 RMS 自动选最强麦。
 
         config HMI_VOICE_VAD_ENABLE
             bool "启用本地 VAD 端点检测"
             default y
             help
-                开启后 800ms 静音 hangover 自动结束；关闭时退化为再次 PTT
-                或 5s 上限结束（仍不允许无限录音）。
+                开启后 1500ms 静音 hangover（且录音满 2000ms）自动结束；
+                关闭时退化为再次 PTT 或 10s 上限结束（仍不允许无限录音）。
 
         config HMI_VOICE_VAD_MIN_LEVEL
             int "VAD 最小 RMS 门限"
             range 50 3000
-            default 350
+            default 250
             help
                 噪声底之上再取的门限下限，避免瞬时尖峰误触发。
 
         config HMI_VOICE_VAD_MAX_LEVEL
             int "VAD 最大 RMS 门限"
             range 500 8000
-            default 3000
+            default 2500
             help
                 噪声底很高时门限封顶，防止完全无法起录。
     endmenu

@@ -67,9 +67,10 @@ static const char *TAG = "voice_ai";
 #define VOICE_RAW_CHUNK_BYTES   (VOICE_BLOCK_FRAMES * VOICE_RAW_CH_SAMPLES * sizeof(int16_t))
 #define VOICE_FRAME_PCM_BYTES   (VOICE_FRAME_SAMPLES * sizeof(int16_t))
 #define VOICE_MIN_SAMPLES       1600            /* 100 ms */
-#define VOICE_MAX_CAPTURE_MS    5000
-#define VOICE_NO_SPEECH_MS      3000
-#define VOICE_HANGOVER_MS       800
+#define VOICE_MAX_CAPTURE_MS    10000
+#define VOICE_NO_SPEECH_MS      4000
+#define VOICE_HANGOVER_MS       1500
+#define VOICE_MIN_SPEECH_MS     2000
 #define VOICE_DING_WAIT_MS      320
 #define VOICE_OPUS_SLOTS        4
 #define VOICE_SLOT_DATA_MAX     4096
@@ -209,6 +210,7 @@ static TaskHandle_t s_session_task;
 static TaskHandle_t s_capture_task;
 
 static volatile voice_phase_t s_phase = PH_IDLE;
+static volatile int s_runtime_mic_slot = -1;
 static uint32_t s_gen;
 static uint32_t s_counters[8];      /* 诊断：VAD无语音/最短/队列溢出/迟到/重复/URL拒绝/超限/格式拒绝 */
 enum {
@@ -779,7 +781,8 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
     ctx.enc_sum_us = &enc_sum_us;
     ctx.end_reason = &end_reason;
 
-    const int slot = CONFIG_HMI_VOICE_MIC_SLOT;
+    int slot = voice_ai_mic_slot_get();
+    const bool auto_slot = (CONFIG_HMI_VOICE_MIC_SLOT < 0);
     int fill = 0;
     int read_err_streak = 0;
     int zero_streak = 0;
@@ -798,6 +801,35 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
     int64_t last_speech_ms = now_ms();
     int64_t cap_start_ms = now_ms();
     bool stack_hwm_1s_logged = false;
+
+    if (auto_slot) {
+        uint64_t psq[4] = {0, 0, 0, 0};
+        int got = 0;
+        for (int b = 0; b < 10; b++) {
+            if (bsp_get_feed_data(true, raw, VOICE_RAW_CHUNK_BYTES) != ESP_OK) break;
+            for (int ch = 0; ch < 4; ch++) {
+                uint64_t sq = 0;
+                for (int i = 0; i < VOICE_BLOCK_FRAMES; i++) {
+                    int32_t v = raw[i * 4 + ch];
+                    sq += (uint64_t)((int64_t)v * (int64_t)v);
+                }
+                psq[ch] += sq;
+            }
+            got++;
+        }
+        if (got > 0) {
+            int best = 0;
+            for (int ch = 1; ch < 4; ch++) {
+                if (psq[ch] > psq[best]) best = ch;
+            }
+            slot = best;
+            s_runtime_mic_slot = best;
+            double n = (double)got * VOICE_BLOCK_FRAMES;
+            ESP_LOGI(TAG, "自动选麦 slot=%d 预探测RMS=[%.0f,%.0f,%.0f,%.0f]",
+                     slot, sqrt((double)psq[0] / n), sqrt((double)psq[1] / n),
+                     sqrt((double)psq[2] / n), sqrt((double)psq[3] / n));
+        }
+    }
 
     while (end_reason == 0) {
         if (s_cap_stop || gen != s_cap_active_gen) {
@@ -868,10 +900,10 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
             if (noise_blocks == 10) {
                 noise_floor = noise_acc / 10.0f;
                 if (noise_floor < 40.0f) noise_floor = 40.0f;
-                if (noise_floor > 800.0f) noise_floor = 800.0f;
+                if (noise_floor > 500.0f) noise_floor = 500.0f;
             }
         }
-        thresh = noise_floor * 2.0f + 120.0f;
+        thresh = noise_floor * 1.8f + 100.0f;
         if (thresh < (float)CONFIG_HMI_VOICE_VAD_MIN_LEVEL) {
             thresh = (float)CONFIG_HMI_VOICE_VAD_MIN_LEVEL;
         }
@@ -881,14 +913,14 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
         bool is_speech = false;
         if (CONFIG_HMI_VOICE_VAD_ENABLE) {
             float zcr = (float)zc / (float)VOICE_BLOCK_FRAMES;
-            is_speech = (rms >= thresh && zcr < 0.55f);
+            is_speech = (rms >= thresh && zcr < 0.65f);
             if (is_speech) {
                 speech_started = true;
                 last_speech_ms = now_ms();
-            } else if (noise_blocks >= 10 && rms < 1200.0f) {
+            } else if (noise_blocks >= 10 && rms < thresh && rms < noise_floor * 1.5f) {
                 noise_floor = noise_floor * 0.98f + rms * 0.02f;
                 if (noise_floor < 40.0f) noise_floor = 40.0f;
-                if (noise_floor > 800.0f) noise_floor = 800.0f;
+                if (noise_floor > 600.0f) noise_floor = 600.0f;
             }
         }
         if ((block_idx & 1) == 0) {
@@ -920,7 +952,7 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
             fill = 0;
         }
 
-        /* 3) 端点检测：3s 无语音 / 5s 上限 / 800ms hangover（VAD 可关）。 */
+        /* 3) 端点检测：4s 无语音 / 10s 上限 / 1.5s hangover（最短录满 2s，VAD 可关）。 */
         int64_t now = now_ms();
         if (!stack_hwm_1s_logged && now - cap_start_ms >= 1000) {
             stack_hwm_1s_logged = true;
@@ -938,6 +970,7 @@ static void capture_run_one(uint32_t gen, int16_t *raw, int16_t *mono,
             break;
         }
         if (CONFIG_HMI_VOICE_VAD_ENABLE && speech_started &&
+            now - cap_start_ms >= VOICE_MIN_SPEECH_MS &&
             now - last_speech_ms >= VOICE_HANGOVER_MS) {
             end_reason = CAP_END_VAD;
             break;
@@ -1677,7 +1710,9 @@ static void resume_airplay_if_needed(bool allow)
         s_airplay_resume_wanted = false;
         return;
     }
-    if (!airplay_esp32_session_active() || audio_out_airplay_active()) {
+    if (!airplay_esp32_session_active() || audio_out_airplay_active() ||
+        !app_music_is_playing()) {
+        /* 会话仍在但音乐处于暂停/空闲时不重新激活 44.1kHz 输出，避免再次抢占麦克风与唤醒。 */
         s_airplay_resume_wanted = false;
         return;
     }
@@ -1843,8 +1878,9 @@ static void run_capture_phase(void)
         session_teardown(true, false);
         return;
     }
-    ESP_LOGI(TAG, "采集开始 capture_start gen=%u mic_slot=%d ws_connected=%d",
-             (unsigned)s_gen, CONFIG_HMI_VOICE_MIC_SLOT,
+    ESP_LOGI(TAG, "采集开始 capture_start gen=%u mic_slot=%d(auto=%d) ws_connected=%d",
+             (unsigned)s_gen, voice_ai_mic_slot_get(),
+             CONFIG_HMI_VOICE_MIC_SLOT < 0 ? 1 : 0,
              (s_ws && s_ws_connected) ? 1 : 0);
 
     bool cap_done = false;
@@ -2031,7 +2067,7 @@ static void run_capture_phase(void)
     if (s_manual_end) {
         ESP_LOGI(TAG, "手动 PTT 结束录音 gen=%u", (unsigned)s_gen);
     } else if (done.reason == CAP_END_VAD) {
-        ESP_LOGI(TAG, "VAD 800ms hangover 结束录音 gen=%u", (unsigned)s_gen);
+        ESP_LOGI(TAG, "VAD %dms hangover 结束录音 gen=%u", VOICE_HANGOVER_MS, (unsigned)s_gen);
     } else if (done.reason == CAP_END_MAX) {
         ESP_LOGI(TAG, "达到 5s 录音上限自动结束 gen=%u", (unsigned)s_gen);
     }
@@ -2345,7 +2381,7 @@ static bool session_prepare_and_start(void)
     emit_state(UI_STATE_LISTENING);
     emit_ripple();
     ESP_LOGI(TAG, "wake gen=%u ptt 进入 LISTENING（mic_slot=%d）", (unsigned)s_gen,
-             CONFIG_HMI_VOICE_MIC_SLOT);
+             voice_ai_mic_slot_get());
 
     /* AirPlay 正在播放：先确认停写并保留会话锚点；有界重试 100ms。 */
     if (audio_out_airplay_active()) {
@@ -2364,6 +2400,7 @@ static bool session_prepare_and_start(void)
             /* 停写未确认（audio_out pending）：不立即 resume begin；标记待恢复，
              * 等 AirPlay 内部清场完成后再由 IDLE 重试切换，避免重复 begin/双写 DMA。 */
             s_airplay_resume_wanted = airplay_esp32_session_active() &&
+                                      app_music_is_playing() &&
                                       !s_audio_suppressed && !s_alert_phase;
             s_airplay_resume_try_ms = now_ms() + 200;
             session_teardown(false, false);
@@ -2538,6 +2575,28 @@ bool voice_ai_is_idle(void)
     return s_phase == PH_IDLE && !s_capture_running && !audio_out_voice_active();
 }
 
+int voice_ai_mic_slot_get(void)
+{
+    int cfg = CONFIG_HMI_VOICE_MIC_SLOT;
+    if (cfg >= 0 && cfg < 4) return cfg;
+    int rt = s_runtime_mic_slot;
+    return (rt >= 0 && rt < 4) ? rt : 0;
+}
+
+void voice_ai_set_auto_mic_slot(int slot)
+{
+    if (CONFIG_HMI_VOICE_MIC_SLOT >= 0) return;
+    if (slot >= 0 && slot < 4) s_runtime_mic_slot = slot;
+}
+
+void voice_ai_force_cancel_busy(const char *reason)
+{
+    if (s_phase == PH_IDLE && !s_capture_running) return;
+    ESP_LOGW(TAG, "超时兜底取消语音会话（reason=%s，phase=%d）",
+             reason ? reason : "watchdog", (int)s_phase);
+    set_force_cancel(VOICE_CANCEL_NET);
+}
+
 void voice_ai_ptt(void)
 {
     ESP_LOGI(TAG, "voice_ai_ptt：投递 VCMD_PTT（phase=%d ready=%d wifi=%d mqtt=%d）",
@@ -2656,7 +2715,7 @@ bool voice_ai_start(void)
     ESP_LOGI(TAG, "voice_ai 启动：host=%s ws_port=%d mic_slot=%d vad=%d "
              "（WS /ws + BP3/Opus 上传，MQTT reply，WAV 下载）",
              ws_config_valid() ? CONFIG_HMI_CHOBIST_HOST : "(未配置)",
-             VOICE_WS_PORT, CONFIG_HMI_VOICE_MIC_SLOT,
+             VOICE_WS_PORT, voice_ai_mic_slot_get(),
              CONFIG_HMI_VOICE_VAD_ENABLE ? 1 : 0);
     ESP_LOGI(TAG, "[mem] voice init: internal=%u B (largest %u B) PSRAM=%u B",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

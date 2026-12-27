@@ -5,6 +5,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 static const char *TAG = "audio_buf";
 
@@ -49,17 +50,43 @@ static bool audio_buffer_queue_chunk(audio_buffer_t *buffer,
     return false;
   }
 
+  int evicted = 0;
+
   portENTER_CRITICAL(&buffer->lock);
 
-  /* Overflow protection: drain oldest frames if at capacity */
+  /* Overflow protection: only at true capacity, evict oldest frames */
   while (buffer->count >= buffer->capacity && buffer->count > 0) {
     uint16_t victim = buffer->sorted[0];
     memmove(&buffer->sorted[0], &buffer->sorted[1],
             (buffer->count - 1) * sizeof(uint16_t));
     buffer->count--;
     buffer->free_stack[buffer->free_top++] = victim;
-    /* Take one token from the semaphore to keep it in sync */
-    xSemaphoreTakeFromISR(buffer->data_ready, NULL);
+    evicted++;
+  }
+
+  if (evicted > 0) {
+    int capacity = buffer->capacity;
+    int count = buffer->count;
+    portEXIT_CRITICAL(&buffer->lock);
+    /* Drain matching semaphore tokens in task context (never FromISR here). */
+    for (int i = 0; i < evicted; i++) {
+      xSemaphoreTake(buffer->data_ready, 0);
+    }
+    if (stats) {
+      stats->buffer_overruns++;
+      stats->packets_dropped += (uint32_t)evicted;
+    }
+    static int64_t last_overflow_log_us;
+    int64_t now_us = esp_timer_get_time();
+    if (now_us - last_overflow_log_us >= 1000000LL) {
+      last_overflow_log_us = now_us;
+      ESP_LOGW(TAG,
+               "Overflow protection: evicted %d oldest frame(s) (%d/%d slots, "
+               "~%.1f s cap); audio truncated",
+               evicted, count + evicted, capacity,
+               (double)capacity * AAC_FRAMES_PER_PACKET * 1000.0 / 44100.0);
+    }
+    portENTER_CRITICAL(&buffer->lock);
   }
 
   if (buffer->free_top == 0) {
